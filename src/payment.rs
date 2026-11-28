@@ -4,7 +4,8 @@
 //! payment header constants, and payment parsing — all framework-agnostic.
 
 use async_trait::async_trait;
-use bsv_rs::wallet::{CreateHmacArgs, ProtoWallet, Protocol, SecurityLevel};
+use bsv_rs::wallet::{CreateHmacArgs, ProtoWallet, Protocol, SecurityLevel, VerifyHmacArgs};
+use subtle::ConstantTimeEq;
 
 use crate::error::{AuthError, Result};
 use crate::types::{BsvPayment, StoredPayment};
@@ -60,41 +61,61 @@ pub trait PaymentStorage: Send + Sync {
 /// The originator string used for HMAC nonce creation/verification.
 pub const NONCE_ORIGINATOR: &str = "payment middleware";
 
+/// The protocol name of the derivation prefix's HMAC.
+const PREFIX_PROTOCOL: &str = "server hmac";
+
+/// The length in bytes of a derivation prefix this crate issues: 16 random
+/// bytes and the whole 32-byte HMAC of them.
+const PREFIX_BYTES: usize = 48;
+
+/// The length in bytes of a derivation prefix issued by a release before
+/// 0.6.6: 16 random bytes and the first 16 bytes of their HMAC. Kept for
+/// values already issued; to be removed in a later release.
+const PREFIX_BYTES_BEFORE_0_6_6: usize = 32;
+
+/// The message of the `bsv_rs::Error::WalletError` with which
+/// `ProtoWallet::verify_hmac` answers an HMAC that does not match.
+const HMAC_MISMATCH: &str = "HMAC is not valid";
+
 /// Creates a stateless HMAC-based derivation prefix nonce.
 ///
-/// The nonce is 32 bytes: 16 random + 16 HMAC, base64-encoded.
-/// The server can verify it later using only its private key,
-/// with no database lookup required.
+/// The prefix is 48 bytes, base64-encoded: 16 random bytes and the whole
+/// 32-byte HMAC of them made with the wallet's `create_hmac` under the
+/// protocol `[2, "server hmac"]`, the key id the base64 of the random bytes,
+/// counterparty self. The server can verify it later using only its private
+/// key, with no database lookup required.
 pub fn create_derivation_prefix(wallet: &ProtoWallet) -> Result<String> {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
 
-    // Generate 16 random bytes
     let mut random_bytes = [0u8; 16];
     getrandom::fill(&mut random_bytes)
         .map_err(|e| AuthError::SdkError(format!("RNG error: {}", e)))?;
 
-    // HMAC the random bytes using a derived key
     let hmac_result = wallet.create_hmac(CreateHmacArgs {
         data: random_bytes.to_vec(),
-        protocol_id: Protocol::new(SecurityLevel::Silent, "server hmac"),
+        protocol_id: Protocol::new(SecurityLevel::Counterparty, PREFIX_PROTOCOL),
         key_id: STANDARD.encode(random_bytes),
         counterparty: None,
     })?;
 
-    // Take first 16 bytes of HMAC
-    let hmac_prefix: Vec<u8> = hmac_result.hmac.into_iter().take(16).collect();
-
-    // Nonce = base64(random || hmac_prefix)
-    let mut nonce_bytes = random_bytes.to_vec();
-    nonce_bytes.extend_from_slice(&hmac_prefix);
+    // Nonce = base64(random || the whole HMAC)
+    let mut nonce_bytes = Vec::with_capacity(PREFIX_BYTES);
+    nonce_bytes.extend_from_slice(&random_bytes);
+    nonce_bytes.extend_from_slice(&hmac_result.hmac);
     Ok(STANDARD.encode(&nonce_bytes))
 }
 
 /// Verifies a derivation prefix nonce was created by this server.
 ///
-/// Uses stateless HMAC verification — recomputes the HMAC from the
-/// random portion and compares against the claimed HMAC.
+/// A 48-byte prefix is checked with the wallet's `verify_hmac` on its whole
+/// 32-byte tag, under the protocol, key id and counterparty it was made with
+/// (a mismatch is `Ok(false)`). A 32-byte prefix, the shape a release before
+/// 0.6.6 issued, is checked as those releases checked it, with a
+/// constant-time comparison of its 16 tag bytes; that path is kept for values
+/// already issued and is to be removed in a later release. A prefix of any
+/// other length is `Ok(false)`, and one that is not base64 is
+/// [`AuthError::InvalidDerivationPrefix`].
 pub fn verify_derivation_prefix(wallet: &ProtoWallet, nonce: &str) -> Result<bool> {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
@@ -103,25 +124,47 @@ pub fn verify_derivation_prefix(wallet: &ProtoWallet, nonce: &str) -> Result<boo
         .decode(nonce)
         .map_err(|_| AuthError::InvalidDerivationPrefix)?;
 
-    if nonce_bytes.len() != 32 {
-        return Ok(false);
+    match nonce_bytes.len() {
+        PREFIX_BYTES => {
+            let (random_bytes, tag) = nonce_bytes.split_at(16);
+            let mut hmac = [0u8; 32];
+            hmac.copy_from_slice(tag);
+            match wallet.verify_hmac(VerifyHmacArgs {
+                data: random_bytes.to_vec(),
+                hmac,
+                protocol_id: Protocol::new(SecurityLevel::Counterparty, PREFIX_PROTOCOL),
+                key_id: STANDARD.encode(random_bytes),
+                counterparty: None,
+            }) {
+                Ok(result) => Ok(result.valid),
+                Err(bsv_rs::Error::WalletError(message)) if message == HMAC_MISMATCH => Ok(false),
+                Err(e) => Err(e.into()),
+            }
+        }
+        PREFIX_BYTES_BEFORE_0_6_6 => verify_prefix_issued_before_0_6_6(wallet, &nonce_bytes),
+        _ => Ok(false),
     }
+}
 
-    let random_bytes = &nonce_bytes[..16];
-    let claimed_hmac = &nonce_bytes[16..];
+/// Checks a 32-byte prefix as releases before 0.6.6 issued it: 16 random
+/// bytes and the first 16 bytes of their HMAC under the protocol
+/// `[0, "server hmac"]`, the key id the base64 of the random bytes,
+/// counterparty self. The 16 bytes are compared with `subtle`'s
+/// `ConstantTimeEq`.
+///
+/// Kept for values already issued; to be removed in a later release.
+fn verify_prefix_issued_before_0_6_6(wallet: &ProtoWallet, nonce_bytes: &[u8]) -> Result<bool> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
 
-    // Recompute HMAC
+    let (random_bytes, claimed_tag) = nonce_bytes.split_at(16);
     let hmac_result = wallet.create_hmac(CreateHmacArgs {
         data: random_bytes.to_vec(),
-        protocol_id: Protocol::new(SecurityLevel::Silent, "server hmac"),
+        protocol_id: Protocol::new(SecurityLevel::Silent, PREFIX_PROTOCOL),
         key_id: STANDARD.encode(random_bytes),
         counterparty: None,
     })?;
-
-    let computed_prefix: Vec<u8> = hmac_result.hmac.into_iter().take(16).collect();
-
-    // Constant-time comparison
-    Ok(computed_prefix == claimed_hmac)
+    Ok(bool::from(hmac_result.hmac[..16].ct_eq(claimed_tag)))
 }
 
 /// Parses the x-bsv-payment header value into a BsvPayment struct.
@@ -207,6 +250,187 @@ pub fn build_success_headers(satoshis_paid: u64, txid: &str) -> Vec<(String, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use bsv_rs::primitives::PrivateKey;
+
+    const SERVER: &str = "0000000000000000000000000000000000000000000000000000000000000001";
+    const OTHER: &str = "0000000000000000000000000000000000000000000000000000000000000003";
+
+    fn server(hex_key: &str) -> ProtoWallet {
+        ProtoWallet::new(Some(PrivateKey::from_hex(hex_key).unwrap()))
+    }
+
+    /// 16 random bytes and the first `tag_len` bytes of their HMAC under
+    /// `[level, "server hmac"]`, key id the base64 of the random bytes.
+    fn prefix_under(wallet: &ProtoWallet, level: SecurityLevel, tag_len: usize) -> String {
+        let mut random_bytes = [0u8; 16];
+        getrandom::fill(&mut random_bytes).unwrap();
+        let hmac_result = wallet
+            .create_hmac(CreateHmacArgs {
+                data: random_bytes.to_vec(),
+                protocol_id: Protocol::new(level, "server hmac"),
+                key_id: STANDARD.encode(random_bytes),
+                counterparty: None,
+            })
+            .unwrap();
+        let mut nonce_bytes = random_bytes.to_vec();
+        nonce_bytes.extend_from_slice(&hmac_result.hmac[..tag_len]);
+        STANDARD.encode(&nonce_bytes)
+    }
+
+    /// A 32-byte prefix built exactly as v0.6.5's `create_derivation_prefix`
+    /// built it.
+    fn prefix_as_0_6_5_made_it(wallet: &ProtoWallet) -> String {
+        let mut random_bytes = [0u8; 16];
+        getrandom::fill(&mut random_bytes)
+            .map_err(|e| AuthError::SdkError(format!("RNG error: {}", e)))
+            .unwrap();
+
+        let hmac_result = wallet
+            .create_hmac(CreateHmacArgs {
+                data: random_bytes.to_vec(),
+                protocol_id: Protocol::new(SecurityLevel::Silent, "server hmac"),
+                key_id: STANDARD.encode(random_bytes),
+                counterparty: None,
+            })
+            .unwrap();
+
+        let hmac_prefix: Vec<u8> = hmac_result.hmac.into_iter().take(16).collect();
+
+        let mut nonce_bytes = random_bytes.to_vec();
+        nonce_bytes.extend_from_slice(&hmac_prefix);
+        STANDARD.encode(&nonce_bytes)
+    }
+
+    fn with_byte_changed(prefix: &str, index: usize) -> String {
+        let mut bytes = STANDARD.decode(prefix).unwrap();
+        bytes[index] ^= 0x01;
+        STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn a_prefix_this_release_issues_is_48_bytes_and_verifies() {
+        let wallet = server(SERVER);
+        for _ in 0..8 {
+            let prefix = create_derivation_prefix(&wallet).unwrap();
+            assert_eq!(STANDARD.decode(&prefix).unwrap().len(), 48);
+            assert!(verify_derivation_prefix(&wallet, &prefix).unwrap());
+        }
+    }
+
+    /// The reference's shape: 16 random bytes and the whole 32-byte HMAC of
+    /// them under `[2, "server hmac"]`.
+    #[test]
+    fn the_prefix_is_the_random_bytes_and_their_whole_tag_under_level_2_server_hmac() {
+        let wallet = server(SERVER);
+        let bytes = STANDARD
+            .decode(create_derivation_prefix(&wallet).unwrap())
+            .unwrap();
+        let (random_bytes, tag) = bytes.split_at(16);
+        let expected = wallet
+            .create_hmac(CreateHmacArgs {
+                data: random_bytes.to_vec(),
+                protocol_id: Protocol::new(SecurityLevel::Counterparty, "server hmac"),
+                key_id: STANDARD.encode(random_bytes),
+                counterparty: None,
+            })
+            .unwrap();
+        assert_eq!(tag, expected.hmac.as_slice());
+    }
+
+    #[test]
+    fn a_48_byte_prefix_with_any_byte_changed_is_refused() {
+        let wallet = server(SERVER);
+        let prefix = create_derivation_prefix(&wallet).unwrap();
+        for index in 0..48 {
+            let changed = with_byte_changed(&prefix, index);
+            assert!(
+                !verify_derivation_prefix(&wallet, &changed).unwrap(),
+                "byte {index}"
+            );
+        }
+    }
+
+    /// A 48-byte value whose tag is under another security level is refused.
+    #[test]
+    fn a_48_byte_prefix_under_another_protocol_level_is_refused() {
+        let wallet = server(SERVER);
+        for level in [SecurityLevel::Silent, SecurityLevel::App] {
+            let prefix = prefix_under(&wallet, level, 32);
+            assert!(!verify_derivation_prefix(&wallet, &prefix).unwrap());
+        }
+        let prefix = prefix_under(&wallet, SecurityLevel::Counterparty, 32);
+        assert!(verify_derivation_prefix(&wallet, &prefix).unwrap());
+    }
+
+    #[test]
+    fn a_prefix_issued_under_another_server_key_is_refused_in_either_shape() {
+        let wallet = server(SERVER);
+        let other = server(OTHER);
+        let new = create_derivation_prefix(&other).unwrap();
+        assert!(verify_derivation_prefix(&other, &new).unwrap());
+        assert!(!verify_derivation_prefix(&wallet, &new).unwrap());
+        let old = prefix_as_0_6_5_made_it(&other);
+        assert!(verify_derivation_prefix(&other, &old).unwrap());
+        assert!(!verify_derivation_prefix(&wallet, &old).unwrap());
+    }
+
+    #[test]
+    fn a_32_byte_prefix_made_as_0_6_5_made_it_still_verifies() {
+        let wallet = server(SERVER);
+        for _ in 0..8 {
+            let prefix = prefix_as_0_6_5_made_it(&wallet);
+            assert_eq!(STANDARD.decode(&prefix).unwrap().len(), 32);
+            assert!(verify_derivation_prefix(&wallet, &prefix).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_32_byte_prefix_with_any_byte_changed_is_refused() {
+        let wallet = server(SERVER);
+        let prefix = prefix_as_0_6_5_made_it(&wallet);
+        for index in 0..32 {
+            let changed = with_byte_changed(&prefix, index);
+            assert!(
+                !verify_derivation_prefix(&wallet, &changed).unwrap(),
+                "byte {index}"
+            );
+        }
+    }
+
+    /// A 32-byte value whose 16 tag bytes are under the new protocol level is
+    /// refused: the 32-byte path reads the shape issued before 0.6.6 only.
+    #[test]
+    fn a_32_byte_prefix_under_level_2_is_refused() {
+        let wallet = server(SERVER);
+        let prefix = prefix_under(&wallet, SecurityLevel::Counterparty, 16);
+        assert!(!verify_derivation_prefix(&wallet, &prefix).unwrap());
+    }
+
+    /// Any length but 48 and 32 is refused as a malformed prefix is: `false`,
+    /// and text that is not base64 is `InvalidDerivationPrefix`.
+    #[test]
+    fn a_prefix_of_any_other_length_is_refused() {
+        let wallet = server(SERVER);
+        let new = STANDARD
+            .decode(create_derivation_prefix(&wallet).unwrap())
+            .unwrap();
+        let old = STANDARD.decode(prefix_as_0_6_5_made_it(&wallet)).unwrap();
+        for len in (0..=96).filter(|len| *len != 32 && *len != 48) {
+            // A valid prefix cut short, or carried on with zeros.
+            for source in [&new, &old] {
+                let mut bytes = source.clone();
+                bytes.resize(len, 0);
+                let text = STANDARD.encode(&bytes);
+                assert!(!verify_derivation_prefix(&wallet, &text).unwrap(), "{len}");
+            }
+        }
+        assert!(matches!(
+            verify_derivation_prefix(&wallet, "not base64!"),
+            Err(AuthError::InvalidDerivationPrefix)
+        ));
+    }
 
     #[test]
     fn test_parse_payment_header() {

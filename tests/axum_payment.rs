@@ -27,7 +27,9 @@ use bsv_rs::script::LockingScript;
 use bsv_rs::transaction::{
     Beef, MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput,
 };
-use bsv_rs::wallet::{Counterparty, GetPublicKeyArgs, ProtoWallet, Protocol, SecurityLevel};
+use bsv_rs::wallet::{
+    Counterparty, CreateHmacArgs, GetPublicKeyArgs, ProtoWallet, Protocol, SecurityLevel,
+};
 use futures::StreamExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -1193,5 +1195,146 @@ async fn missing_mining_context_is_503_and_never_served() {
         body["description"].as_str().unwrap().contains("Finality"),
         "{body}"
     );
+    assert_eq!(app.served.load(Ordering::SeqCst), 0);
+}
+
+/// A 32-byte prefix built exactly as v0.6.5's `create_derivation_prefix`
+/// built it.
+fn prefix_as_0_6_5_made_it(wallet: &ProtoWallet) -> String {
+    let mut random_bytes = [0u8; 16];
+    getrandom::fill(&mut random_bytes).unwrap();
+    let hmac_result = wallet
+        .create_hmac(CreateHmacArgs {
+            data: random_bytes.to_vec(),
+            protocol_id: Protocol::new(SecurityLevel::Silent, "server hmac"),
+            key_id: B64.encode(random_bytes),
+            counterparty: None,
+        })
+        .unwrap();
+    let hmac_prefix: Vec<u8> = hmac_result.hmac.into_iter().take(16).collect();
+    let mut nonce_bytes = random_bytes.to_vec();
+    nonce_bytes.extend_from_slice(&hmac_prefix);
+    B64.encode(&nonce_bytes)
+}
+
+/// One prefix of each shape the gate accepts, made by the server's key and
+/// not recorded: the 48-byte prefix this release issues and the 32-byte
+/// prefix of a release before 0.6.6.
+fn both_shapes() -> [(&'static str, String); 2] {
+    [
+        (
+            "48-byte",
+            create_derivation_prefix(&wallet(SERVER_KEY)).unwrap(),
+        ),
+        ("32-byte", prefix_as_0_6_5_made_it(&wallet(SERVER_KEY))),
+    ]
+}
+
+#[tokio::test]
+async fn a_challenge_carries_a_48_byte_prefix() {
+    let app = app(headers_answering_root(""));
+    let (status, response, _) = send(&app, Some(&identity(SENDER_KEY)), None).await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+    let prefix = header(&response, payment_headers::DERIVATION_PREFIX).unwrap();
+    assert_eq!(B64.decode(prefix).unwrap().len(), 48);
+}
+
+/// The replay store under both shapes: each prefix is served once, and a
+/// second transaction under it, or the first again, is refused 402 with a
+/// fresh challenge.
+#[tokio::test]
+async fn each_shape_is_served_once_and_refused_when_paid_again() {
+    let sender = identity(SENDER_KEY);
+    for (shape, prefix) in both_shapes() {
+        let prefix = issued(prefix);
+        let script = payer_script(SENDER_KEY, &prefix);
+        let (t1, root1) = proven_beef_at(HEIGHT, PRICE, &script);
+        let (t2, root2) = proven_beef_at(HEIGHT + 1, PRICE, &script);
+        let headers: Arc<dyn HeaderService> =
+            Arc::new(Roots(vec![(HEIGHT, root1), (HEIGHT + 1, root2)]));
+        let app = app(Some(headers));
+        let (status, _, body) = send(&app, Some(&sender), Some(payment_header(&prefix, &t1))).await;
+        assert_eq!(status, StatusCode::OK, "{shape}: {body}");
+        assert_eq!(body["prefix"], prefix, "{shape}");
+        for tx in [&t2, &t1] {
+            let (status, response, body) =
+                send(&app, Some(&sender), Some(payment_header(&prefix, tx))).await;
+            assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{shape}: {body}");
+            assert_eq!(body["code"], "ERR_INVALID_DERIVATION_PREFIX", "{shape}");
+            assert_fresh_challenge(&response, Some(&prefix));
+        }
+        assert_eq!(app.served.load(Ordering::SeqCst), 1, "{shape}");
+    }
+}
+
+/// Expiry under both shapes: a prefix the store never recorded, and one
+/// recorded with a window of zero seconds, are refused 402.
+#[tokio::test]
+async fn each_shape_unrecorded_or_past_its_window_is_refused() {
+    let sender = identity(SENDER_KEY);
+    for (shape, prefix) in both_shapes() {
+        let (beef, root) = proven_beef(PRICE, &payer_script(SENDER_KEY, &prefix));
+        let app = app(headers_answering_root(&root));
+        let (status, _, body) =
+            send(&app, Some(&sender), Some(payment_header(&prefix, &beef))).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{shape}: {body}");
+        assert_eq!(body["code"], "ERR_INVALID_DERIVATION_PREFIX", "{shape}");
+        let store = Arc::new(MemoryPaymentStorage::default());
+        let gate = Arc::new(
+            PaymentGate::new(wallet(SERVER_KEY), PRICE, headers_answering_root(&root))
+                .with_prefix_store(store.clone(), 0),
+        );
+        store.store_derivation_prefix(&prefix, 0).await.unwrap();
+        let served = Arc::new(AtomicUsize::new(0));
+        let count = served.clone();
+        let router = Router::new()
+            .route(
+                "/paid",
+                post(move |_: VerifiedPayment| async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    "served"
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(gate, require_payment));
+        let expired = App { router, served };
+        let (status, _, body) = send(
+            &expired,
+            Some(&sender),
+            Some(payment_header(&prefix, &beef)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{shape}: {body}");
+        assert_eq!(body["code"], "ERR_INVALID_DERIVATION_PREFIX", "{shape}");
+        assert_eq!(app.served.load(Ordering::SeqCst), 0, "{shape}");
+        assert_eq!(expired.served.load(Ordering::SeqCst), 0, "{shape}");
+    }
+}
+
+/// A prefix of either shape under another server's key, one with a byte
+/// changed, and one of another length are refused 400
+/// `ERR_INVALID_DERIVATION_PREFIX`, as a malformed prefix is.
+#[tokio::test]
+async fn a_foreign_changed_or_other_length_prefix_is_400_in_either_shape() {
+    let app = app(headers_answering_root(""));
+    let sender = identity(SENDER_KEY);
+    let mut refused = vec![
+        create_derivation_prefix(&wallet(OTHER_KEY)).unwrap(),
+        prefix_as_0_6_5_made_it(&wallet(OTHER_KEY)),
+    ];
+    for (_, prefix) in both_shapes() {
+        let mut bytes = B64.decode(issued(prefix)).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        refused.push(B64.encode(&bytes));
+        bytes.push(0);
+        refused.push(B64.encode(&bytes));
+    }
+    for prefix in refused {
+        let (beef, _) = proven_beef(PRICE, &payer_script(SENDER_KEY, &prefix));
+        let (status, _, body) =
+            send(&app, Some(&sender), Some(payment_header(&prefix, &beef))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{prefix}: {body}");
+        assert_eq!(body["code"], "ERR_INVALID_DERIVATION_PREFIX", "{prefix}");
+    }
     assert_eq!(app.served.load(Ordering::SeqCst), 0);
 }

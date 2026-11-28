@@ -4,7 +4,7 @@ Framework-independent BRC-31 authentication and BRC-29 payment middleware for
 BSV, with an optional Axum payment gate. Supply storage and a header service;
 the crate supplies protocol verification.
 
-This tree is **0.6.5** (`Cargo.toml` says 0.6.5); each release is the tag
+This tree is **0.6.6** (`Cargo.toml` says 0.6.6); each release is the tag
 `v<version>`, published on crates.io as the same version. It depends on
 **bsv-rs 0.8.12** by caret, and the re-exported bsv-rs types come from that
 line, so a consumer moves bsv-rs and this crate together.
@@ -15,7 +15,7 @@ page carries one Release per tag.
 
 ```toml
 [dependencies]
-bsv-middleware-rs = { version = "0.6.5", features = ["axum"] }
+bsv-middleware-rs = { version = "0.6.6", features = ["axum"] }
 ```
 
 The `axum` feature (off by default) adds the Axum 0.8 gate in `axum_layer`.
@@ -91,6 +91,16 @@ under the same prefix, whatever its transaction, is refused 402
 `ERR_INVALID_DERIVATION_PREFIX` with a fresh challenge before the handler or
 its wallet is called, where the reference TypeScript middleware keys replay by
 the txid and takes it as a new payment (the divergence).
+
+The derivation prefix a 402 issues is the 48-byte nonce of the reference's
+shape: 16 random bytes and the whole 32-byte HMAC of them under the protocol
+`[2, "server hmac"]`, made with the wallet's `create_hmac` and checked with
+its `verify_hmac` (MATCH in shape and protocol: ts-stack@57c5f13
+`packages/sdk/src/auth/utils/createNonce.ts:27-42`, `verifyNonce.ts:58-75`).
+A 32-byte prefix issued by an earlier release is still accepted, its 16 tag
+bytes compared in constant time, and will stop being accepted in a later
+release; a host should run this release for longer than a prefix's lifetime
+(the store's TTL, an hour by default) before taking that later one.
 
 [examples/axum_server.rs](examples/axum_server.rs) wires the gate behind a
 BRC-31 auth layer with in-memory sessions:
