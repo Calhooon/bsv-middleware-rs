@@ -37,8 +37,8 @@
 //! about a kilobyte (in 727 real payments the median was 1.2 KB and the
 //! largest 434 KB); a host that must read a larger payment names its figure.
 //! A host is memory-limited.
-//! The figure is provisional: it is read again at this crate's next bsv-rs
-//! pin and raised to the door's natural figure then.
+//! The figure is provisional: it is read again at each bsv-rs pin of this
+//! crate and raised to the door's natural figure when a pin allows it.
 //!
 //! Order of checks:
 //! 1. a header service is configured, else `NoHeaderService`, before the

@@ -70,10 +70,10 @@ bytes alone; a request whose payment is in the header keeps its body. An
 ordinary payment is about a kilobyte (in 727 real payments the median was
 1.2 KB and the largest 434 KB); a host that must read a larger payment names
 its figure. A host is memory-limited. The figure is provisional: it is read
-again at this crate's next bsv-rs pin and raised to the door's natural figure
-then. The reference's payment middleware names 4 MiB as the limit on the
-payment part of a multipart body, a transport it leaves off by default
-(`enableMultipart = false`), and answers a larger part 413 with
+again at each bsv-rs pin of this crate and raised to the door's natural figure
+when a pin allows it. The reference's payment middleware names 4 MiB as the
+limit on the payment part of a multipart body, a transport it leaves off by
+default (`enableMultipart = false`), and answers a larger part 413 with
 `ERR_MALFORMED_PAYMENT` (ts-stack@57c5f13
 `packages/middleware/payment-express-middleware/src/index.ts:366`, `:368`,
 `:268-273`); the status here matches, the code differs on purpose (not
