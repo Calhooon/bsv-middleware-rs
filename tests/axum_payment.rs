@@ -20,7 +20,7 @@ use bsv_middleware_rs::axum_layer::{
 use bsv_middleware_rs::payment::{
     create_derivation_prefix, payment_headers, verify_derivation_prefix,
 };
-use bsv_middleware_rs::payment_core::BRC29_PROTOCOL_NAME;
+use bsv_middleware_rs::payment_core::{UnverifiableReason, BRC29_PROTOCOL_NAME};
 use bsv_middleware_rs::{AuthContext, HeaderLookupError, HeaderService, PaymentStorage};
 use bsv_rs::primitives::{sha256d, to_var_int, PrivateKey, PublicKey};
 use bsv_rs::script::LockingScript;
@@ -182,7 +182,12 @@ fn issued(prefix: String) -> String {
 }
 
 fn payment_header(prefix: &str, tx: &[u8]) -> String {
-    json!({ "derivationPrefix": prefix, "derivationSuffix": SUFFIX, "transaction": B64.encode(tx) })
+    payment_header_text(prefix, &B64.encode(tx))
+}
+
+/// The header with `text` as its `transaction`, base64 or not.
+fn payment_header_text(prefix: &str, text: &str) -> String {
+    json!({ "derivationPrefix": prefix, "derivationSuffix": SUFFIX, "transaction": text })
         .to_string()
 }
 
@@ -834,7 +839,15 @@ async fn one_byte_over_the_figure_is_413_with_the_pinned_body_and_never_parsed()
     // Bytes no BEEF reader would pass (a bad version word at offset 0): a
     // parse would answer 400, the bound answers 413 first.
     let garbage = vec![0x07u8; over];
-    let cases: [(Body, Option<String>, Option<usize>); 5] = [
+    // The payment's base64 with one of its two `=` dropped: an odd length
+    // (819,203), counted as 614,401 bytes.
+    let encoded = B64.encode(&beef);
+    assert!(encoded.ends_with("=="));
+    let odd = &encoded[..encoded.len() - 1];
+    assert_eq!(odd.len() % 2, 1);
+    // Header text that is not base64 at all, counted as 614,403 bytes.
+    let not_base64 = "!".repeat(819_205);
+    let cases: [(Body, Option<String>, Option<usize>); 7] = [
         // Streamed, its length unknown until one byte past the figure.
         (in_pieces(&beef, 64 * 1024), None, None),
         (in_pieces(&garbage, 4096), None, None),
@@ -846,6 +859,16 @@ async fn one_byte_over_the_figure_is_413_with_the_pinned_body_and_never_parsed()
             Body::empty(),
             Some(payment_header(&prefix, &beef)),
             Some(over),
+        ),
+        (
+            Body::empty(),
+            Some(payment_header_text(&prefix, odd)),
+            Some(over),
+        ),
+        (
+            Body::empty(),
+            Some(payment_header_text(&prefix, &not_base64)),
+            Some(over + 2),
         ),
     ];
     for (body, header, size) in cases {
@@ -871,6 +894,80 @@ async fn one_byte_over_the_figure_is_413_with_the_pinned_body_and_never_parsed()
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["tx_len"], over);
+}
+
+#[tokio::test]
+async fn every_header_length_is_counted_at_the_figure_and_one_byte_over() {
+    // Each remainder of the text's length by four, and both paddings: at
+    // exactly the figure the text goes on to the decoder and the verifier
+    // (400, these are no payment); one byte over, it is 413 before either.
+    let texts = [
+        ("A".repeat(400), 300),
+        ("A".repeat(401), 300),
+        ("A".repeat(402), 301),
+        ("A".repeat(403), 302),
+        (format!("{}=", "A".repeat(399)), 299),
+        (format!("{}==", "A".repeat(398)), 298),
+    ];
+    let prefix = prefix();
+    for (text, count) in texts {
+        let remainder = text.len() % 4;
+        let headers = recording_headers("");
+        let at = app_reading(Some(headers.clone()), Some(count));
+        let (status, _, body) = send(
+            &at,
+            Some(&identity(SENDER_KEY)),
+            Some(payment_header_text(&prefix, &text)),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "remainder {remainder}: {body}"
+        );
+        assert_eq!(body["code"], "ERR_INVALID_PAYMENT", "remainder {remainder}");
+        let over = app_reading(Some(headers.clone()), Some(count - 1));
+        let (status, _, body) = send(
+            &over,
+            Some(&identity(SENDER_KEY)),
+            Some(payment_header_text(&prefix, &text)),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "remainder {remainder}: {body}"
+        );
+        assert_eq!(body, size_decline(Some(count), count - 1));
+        assert!(headers.1.lock().unwrap().is_empty(), "a header was asked");
+        assert_eq!(at.served.load(Ordering::SeqCst), 0);
+        assert_eq!(over.served.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_size_decline_carries_its_reason_for_the_hosts_log_line() {
+    let prefix = prefix();
+    let app = app_reading(headers_answering_root(""), Some(10));
+    let (status, response, _) = send(
+        &app,
+        Some(&identity(SENDER_KEY)),
+        Some(payment_header_text(&prefix, &"A".repeat(16))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let reason = response
+        .extensions()
+        .get::<UnverifiableReason>()
+        .expect("the reason in the response's extensions");
+    assert!(reason.is_size_decline());
+    assert_eq!(
+        *reason,
+        UnverifiableReason::SizeNotJudged {
+            size: Some(12),
+            budget: 10
+        }
+    );
 }
 
 #[tokio::test]

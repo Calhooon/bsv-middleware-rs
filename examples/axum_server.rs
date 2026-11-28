@@ -328,7 +328,11 @@ async fn require_auth(
         request_id,
         body: body_bytes,
     };
-    let mut req = axum::http::Request::from_parts(parts, axum::body::Body::empty());
+    // The body was read here to check its signature (BRC-31 signs it), at
+    // most this layer's own bound; the request goes on with the same bytes,
+    // so the payment gate's body transport reads them, at most its figure.
+    let body = axum::body::Body::from(auth.body.clone());
+    let mut req = axum::http::Request::from_parts(parts, body);
     // The payment gate derives the BRC-29 key for this identity.
     req.extensions_mut()
         .insert(AuthContext::authenticated(auth.identity_key.clone()));

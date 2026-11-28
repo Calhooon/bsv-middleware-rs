@@ -64,16 +64,18 @@ before any of it is parsed or verified, 413 `ERR_PAYMENT_SIZE` with
 `budget` (the figure in force), `size` where known, and a `description`
 that says it was not judged: a bound of this host, not a rule of the chain,
 and no verdict on the payment (`UnverifiableReason::SizeNotJudged`,
-`is_size_decline()`, `size_decline_body()`). The bound is on the payment's
+`is_size_decline()`, `size_decline_body()`; the 413 carries the reason in
+its extensions, for a host's one `payment.not_judged` log line). The bound is on the payment's
 bytes alone; a request whose payment is in the header keeps its body. An
 ordinary payment is about a kilobyte (in 727 real payments the median was
 1.2 KB and the largest 434 KB); a host that must read a larger payment names
 its figure. A host is memory-limited. The figure is provisional: it is read
 again at this crate's next bsv-rs pin and raised to the door's natural figure
-then. The reference's payment middleware names 4 MiB for a body-carried
-payment and answers a larger one 413 with `ERR_MALFORMED_PAYMENT`
-(ts-stack@57c5f13
-`packages/middleware/payment-express-middleware/src/index.ts:368`,
+then. The reference's payment middleware names 4 MiB as the limit on the
+payment part of a multipart body, a transport it leaves off by default
+(`enableMultipart = false`), and answers a larger part 413 with
+`ERR_MALFORMED_PAYMENT` (ts-stack@57c5f13
+`packages/middleware/payment-express-middleware/src/index.ts:366`, `:368`,
 `:268-273`); the status here matches, the code differs on purpose (not
 judged is not malformed), and the default here is lower.
 Underpaid and wrong-script payments get a 402 with a fresh challenge, a
