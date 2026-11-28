@@ -58,7 +58,9 @@
 //! before any of it is parsed or verified: 413 [`ERR_PAYMENT_SIZE`] with the
 //! body of [`UnverifiableReason::size_decline_body`] (`code`, `description`,
 //! `budget`, and `size` where the gate knows it). A payment in the header is
-//! measured by its decoded length before it is decoded; a payment in the body
+//! counted from its text's length and trailing `=` before any of it is
+//! decoded, whatever that length and whether or not the text is base64; a
+//! payment in the body
 //! is read to its end, at most the figure, and the reading stops at one byte
 //! past it. The bound is on the payment's bytes alone: a request whose payment
 //! travels in the header keeps its body for the handler, of any length. An
@@ -68,11 +70,34 @@
 //! is read again at this crate's next bsv-rs pin and raised to the door's
 //! natural figure then.
 //!
-//! The reference's payment middleware names 4 MiB for a body-carried payment
-//! and answers a larger one 413 with `ERR_MALFORMED_PAYMENT` (`[SRC]
-//! ts-stack@57c5f13 packages/middleware/payment-express-middleware/src/index.ts:368`,
+//! The reference's payment middleware names 4 MiB as the limit on the
+//! payment part of a multipart body, a transport it leaves off by default
+//! (`enableMultipart = false`), and answers a larger part 413 with
+//! `ERR_MALFORMED_PAYMENT` (`[SRC] ts-stack@57c5f13
+//! packages/middleware/payment-express-middleware/src/index.ts:366`, `:368`,
 //! `:268-273`). The status here matches; the code differs on purpose (a
 //! payment not judged is not malformed); the default here is lower.
+//!
+//! # Counting a size decline
+//!
+//! The crate writes no log. Each 413 [`ERR_PAYMENT_SIZE`] carries its
+//! [`UnverifiableReason::SizeNotJudged`] in the response's extensions; a
+//! host counts it with one line, written by a layer around the gate where
+//! [`UnverifiableReason::is_size_decline`] holds, the payer being the
+//! request's [`AuthContext::identity_key`]:
+//!
+//! ```text
+//! payment.not_judged code=ERR_PAYMENT_SIZE resource=Size size=<bytes or none> budget=<bytes> payer=<identity key>
+//! ```
+//!
+//! ```ignore
+//! if let Some(UnverifiableReason::SizeNotJudged { size, budget }) =
+//!     response.extensions().get::<UnverifiableReason>()
+//! {
+//!     let size = size.map_or_else(|| "none".to_string(), |s| s.to_string());
+//!     log::warn!("payment.not_judged code=ERR_PAYMENT_SIZE resource=Size size={size} budget={budget} payer={payer}");
+//! }
+//! ```
 //!
 //! The handler receives the bytes read in [`VerifiedPayment::transaction`],
 //! to internalize; its request body is empty, the body having been the
@@ -359,10 +384,11 @@ pub async fn require_payment(
     };
     let budget = gate.payment_bytes_limit;
     let (read, transaction) = match &payment.transaction {
-        // The reference's transport: the transaction in the header, measured
-        // by its decoded length before it is decoded.
+        // The reference's transport: the transaction in the header, counted
+        // from its text's length before any of it is decoded.
         Some(encoded) => {
-            if let Some(size) = decoded_len(encoded).filter(|size| *size > budget) {
+            let size = decoded_len(encoded);
+            if size > budget {
                 return size_declined(Some(size as u64), budget);
             }
             let Ok(transaction) = STANDARD.decode(encoded) else {
@@ -510,31 +536,38 @@ async fn challenge(gate: &PaymentGate, code: &str, description: &str) -> Respons
     response
 }
 
-/// The length `encoded` decodes to as padded standard base64, or `None`
-/// when it is not a padded length (it is then refused as not base64).
-fn decoded_len(encoded: &str) -> Option<usize> {
-    let bytes = encoded.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
-        return None;
-    }
-    let padding = bytes
-        .iter()
+/// The bytes `encoded` decodes to as base64, counted from its length and
+/// trailing `=` alone: every length is counted, whatever its remainder by
+/// four and whether or not the text is base64. For a text the decoder
+/// accepts, this is its decoded length.
+fn decoded_len(encoded: &str) -> usize {
+    let len = encoded.len();
+    let padding = encoded
+        .bytes()
         .rev()
         .take(2)
-        .take_while(|b| **b == b'=')
+        .take_while(|&b| b == b'=')
         .count();
-    Some(bytes.len() / 4 * 3 - padding)
+    let tail = match len % 4 {
+        2 => 1,
+        3 => 2,
+        _ => 0,
+    };
+    (len / 4 * 3 + tail).saturating_sub(padding)
 }
 
 /// 413 [`ERR_PAYMENT_SIZE`]: the payment is longer than the gate reads, and
-/// was not judged.
+/// was not judged. The response carries the [`UnverifiableReason`] in its
+/// extensions, for the host's one log line (see the module doc).
 fn size_declined(size: Option<u64>, budget: usize) -> Response {
     let reason = UnverifiableReason::SizeNotJudged {
         size,
         budget: budget as u64,
     };
     let body = reason.size_decline_body().unwrap_or_default();
-    (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(body)).into_response()
+    let mut response = (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(body)).into_response();
+    response.extensions_mut().insert(reason);
+    response
 }
 
 /// 400: the body failed in flight (a body cut off): no verdict on the payment.

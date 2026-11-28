@@ -125,6 +125,8 @@ pub fn verify_derivation_prefix(wallet: &ProtoWallet, nonce: &str) -> Result<boo
 }
 
 /// Parses the x-bsv-payment header value into a BsvPayment struct.
+///
+/// It reads bytes of any size; the caller bounds what it hands over.
 pub fn parse_payment_header(header_value: &str) -> Result<BsvPayment> {
     serde_json::from_str(header_value).map_err(|e| AuthError::MalformedPayment(e.to_string()))
 }

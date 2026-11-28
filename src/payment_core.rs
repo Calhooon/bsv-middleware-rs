@@ -422,6 +422,9 @@ pub fn brc29_locking_script(
 ///
 /// `Err` is the source's failure. It says nothing about the payment and is
 /// never an acceptance.
+///
+/// It reads bytes of any size; the caller bounds what it hands over (the
+/// Axum gate does).
 pub async fn verify_payment<R: Read>(
     payment: &PaymentToVerify<'_>,
     transaction: R,
@@ -443,6 +446,9 @@ pub async fn verify_payment<R: Read>(
 /// ([`AsyncByteSource`], the trait bsv-rs 0.4.0 ships): a request body, an
 /// object store's body stream. The same order of checks and the same
 /// verdicts, through [`verify_stream_async`].
+///
+/// It reads bytes of any size; the caller bounds what it hands over (the
+/// Axum gate does).
 pub async fn verify_payment_async<S: AsyncByteSource>(
     payment: &PaymentToVerify<'_>,
     transaction: &mut S,
@@ -478,6 +484,9 @@ pub async fn verify_payment_async<S: AsyncByteSource>(
 /// Nothing is refused for its size or its counts.
 ///
 /// `Err` is the source's failure and says nothing about the payment.
+///
+/// It reads bytes of any size; the caller bounds what it hands over (the
+/// Axum gate does).
 pub fn verify_payment_output_only<R: Read>(
     payment: &PaymentToVerify<'_>,
     mut transaction: R,
@@ -518,6 +527,9 @@ pub fn verify_payment_output_only<R: Read>(
 }
 
 /// [`verify_payment_output_only`] over an [`AsyncByteSource`].
+///
+/// It reads bytes of any size; the caller bounds what it hands over (the
+/// Axum gate does).
 pub async fn verify_payment_output_only_async<S: AsyncByteSource>(
     payment: &PaymentToVerify<'_>,
     transaction: &mut S,
@@ -1834,6 +1846,36 @@ mod tests {
             verify_payment(&p, broken(), None).await.unwrap(),
             PaymentVerdict::NoHeaderService
         );
+    }
+
+    #[tokio::test]
+    async fn the_async_verifier_stops_reading_at_the_invalid_byte() {
+        // A bad version word in the first of three chunks: the verifier
+        // refuses it there and never takes the third.
+        let bytes = [0x07u8; 24];
+        let (_, root) = proven_beef(&[(PRICE, OP_TRUE.to_vec())]);
+        let headers = StubHeaders::answering(HEIGHT, Ok(root));
+        let mut source = Chunks {
+            bytes: &bytes,
+            chunk: 8,
+            fail_at_end: false,
+        };
+        let verdict = verify_payment_async(&payment(0, OP_TRUE), &mut source, Some(&headers))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                verdict,
+                PaymentVerdict::Unverifiable(UnverifiableReason::InvalidBeef {
+                    offset: 0,
+                    kind: Kind::BadVersion,
+                    ..
+                })
+            ),
+            "{verdict:?}"
+        );
+        assert!(source.bytes.len() >= 8, "read past the refusal");
+        assert!(headers.asked.lock().unwrap().is_empty());
     }
 
     // ---- the roots ----
