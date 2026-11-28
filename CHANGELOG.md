@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.7] - 2026-11-28
+
+- bsv-rs floor 0.8.15 (`bsv-rs = "0.8.15"` by caret, from `"0.8.12"`; the features unchanged: `auth`, `wallet`, `transaction`): a caller's lock can no longer hold this crate on a bsv-rs below 0.8.15. No code change in this crate, no wire change.
+- bsv-rs 0.8.15 is the patched version named by six published bsv-rs advisories: GHSA-f2rq-878r-pgxv, GHSA-jx5m-j63r-7fgw, GHSA-pfv3-7r7f-mhgh, GHSA-jjhc-7hvh-c3hm, GHSA-mp9c-g2q9-q3qw and GHSA-jgrp-wvcx-vxf3. The floor also passes 0.8.13 and 0.8.14, the patched versions named by the published advisories GHSA-j4w5-4g84-q3f4 (0.8.13) and GHSA-wh67-gjx6-4qqh, GHSA-56fp-4337-6vfh, GHSA-7vx5-cf5p-5c48, GHSA-33px-hj7f-4cpj, GHSA-63w6-rpmj-r9gg, GHSA-grrj-gwrr-v7r3, GHSA-mqr8-3gvc-hhg3, GHSA-43mf-m7fg-m74w, GHSA-fm3p-cmwv-rf6h and GHSA-4gp5-q4cj-4qjf (0.8.14).
+- Words only, in the README and two module docs (`payment_core`, `axum_layer`): the sentence on the payment figure now reads "The figure is provisional: it is read again at each bsv-rs pin of this crate and raised to the door's natural figure when a pin allows it." The payment figure (614,400 bytes) was read again at this pin and stays as it is.
+- No test and no fixture changes; the 22 BRC-29 vectors are unchanged.
+
 ## [0.6.6] - 2026-11-28
 
 - The derivation prefix this crate issues (`create_derivation_prefix`, the Axum gate's 402 challenge) is now the 48-byte nonce of the reference's shape, base64: 16 random bytes and the whole 32-byte HMAC of them, made with the wallet's `create_hmac` under the protocol `[2, "server hmac"]`, the key id the base64 of the random bytes, counterparty self. `verify_derivation_prefix` checks a 48-byte prefix with the wallet's `verify_hmac` on the whole tag, under the same protocol, key id and counterparty; a mismatch is `false`.
