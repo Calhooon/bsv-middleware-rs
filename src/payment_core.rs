@@ -1448,15 +1448,21 @@ mod tests {
         );
     }
 
-    /// `parent:0` (a P2PKH of `key`) spent with a signature of hash type
-    /// `scope` over `digest(raw, scope)`; the subject pays `OP_TRUE`.
+    /// `parent:0` (a P2PKH of `key`) spent by a transaction of version
+    /// `version` with a signature of hash type `scope` over
+    /// `digest(raw, scope)`, `raw` being that transaction's own bytes (the
+    /// digest covers the version word); the subject pays `OP_TRUE`.
     fn signed_spend(
         parent: &Transaction,
         key: &PrivateKey,
+        version: u32,
         scope: u32,
         digest: impl Fn(&[u8], &Script) -> [u8; 32],
     ) -> Transaction {
         let mut subject = spending(parent, &[(PRICE, OP_TRUE.to_vec())]);
+        // Before the first serialization: the digest and the bytes submitted
+        // are of one transaction.
+        subject.version = version;
         let lock = parent.outputs[0].locking_script.as_script();
         let sighash = digest(&subject.to_binary(), lock);
         let sig = TransactionSignature::new(key.sign(&sighash).unwrap(), scope);
@@ -1473,7 +1479,9 @@ mod tests {
     /// signing digest, the node's dispatch: BIP143 for a FORKID type without
     /// CHRONICLE, the original digest for FORKID|CHRONICLE. A signature over
     /// the BIP143 digest under FORKID|CHRONICLE (what `SigningContext` signed
-    /// in bsv-rs 0.6.1) is refused.
+    /// in bsv-rs 0.6.1) is refused. The FORKID|CHRONICLE spends are built at
+    /// transaction version 2, where bsv-rs applies the Chronicle rules by
+    /// default (Calhooon/bsv-rs#1064); the FORKID spend at version 1.
     #[tokio::test]
     async fn the_door_verifies_against_the_sdks_dispatched_signing_digest() {
         const FORKID: u32 = SIGHASH_ALL | SIGHASH_FORKID;
@@ -1512,23 +1520,23 @@ mod tests {
                 full(&beef, OP_TRUE, &headers).await
             }
         };
-        for scope in [FORKID, CHRONICLE] {
-            let subject = signed_spend(&parent, &key, scope, context(scope));
+        for (version, scope) in [(1, FORKID), (2, CHRONICLE)] {
+            let subject = signed_spend(&parent, &key, version, scope, context(scope));
             assert_eq!(
                 door(&subject).await,
                 PaymentVerdict::Verified { satoshis: PRICE },
-                "{scope:#x}"
+                "{scope:#x} at version {version}"
             );
         }
         // Under FORKID alone the two digests are one; under CHRONICLE they part.
-        let raw = signed_spend(&parent, &key, FORKID, context(FORKID)).to_binary();
+        let raw = signed_spend(&parent, &key, 1, FORKID, context(FORKID)).to_binary();
         let lock = parent.outputs[0].locking_script.as_script();
         assert_eq!(context(FORKID)(&raw, lock), bip143(FORKID)(&raw, lock));
         assert_ne!(
             context(CHRONICLE)(&raw, lock),
             bip143(CHRONICLE)(&raw, lock)
         );
-        let stale = signed_spend(&parent, &key, CHRONICLE, bip143(CHRONICLE));
+        let stale = signed_spend(&parent, &key, 2, CHRONICLE, bip143(CHRONICLE));
         assert!(
             matches!(
                 door(&stale).await,
@@ -1540,6 +1548,43 @@ mod tests {
             ),
             "a CHRONICLE signature over the BIP143 digest is refused"
         );
+    }
+
+    /// The hash type and the transaction version together, as the door reads
+    /// them through bsv-rs's default mode (Calhooon/bsv-rs#1064): a
+    /// FORKID|CHRONICLE signature verifies at transaction version 2, where
+    /// the Chronicle rules apply by default, and a FORKID signature verifies
+    /// at version 1. Each spend is signed over its own bytes, so its digest
+    /// carries the version it is submitted at.
+    #[tokio::test]
+    async fn a_chronicle_signature_at_version_2_and_a_forkid_signature_at_version_1_verify() {
+        const FORKID: u32 = SIGHASH_ALL | SIGHASH_FORKID;
+        const CHRONICLE: u32 = FORKID | 0x20;
+        let key = PrivateKey::from_hex(SENDER_KEY).unwrap();
+        let parent = spending(
+            &coinbase(&[(1, vec![0x52])]),
+            &[(PRICE, p2pkh(&key.public_key().hash160()))],
+        );
+        let context = |scope: u32| {
+            move |raw: &[u8], lock: &Script| {
+                SigningContext::new(raw, 0, PRICE, lock)
+                    .compute_sighash(scope)
+                    .unwrap()
+            }
+        };
+        for (version, scope) in [(2u32, CHRONICLE), (1u32, FORKID)] {
+            let subject = signed_spend(&parent, &key, version, scope, context(scope));
+            // The bytes the door reads lead with the version the spend was
+            // signed at.
+            assert_eq!(&subject.to_binary()[..4], &version.to_le_bytes());
+            let (beef, root) = beef_of(&[&parent, &subject], true);
+            let headers = StubHeaders::answering(HEIGHT, Ok(root));
+            assert_eq!(
+                full(&beef, OP_TRUE, &headers).await,
+                PaymentVerdict::Verified { satoshis: PRICE },
+                "{scope:#x} at version {version}"
+            );
+        }
     }
 
     #[tokio::test]
