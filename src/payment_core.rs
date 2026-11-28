@@ -23,7 +23,22 @@
 //! hand and the reader's index, never the BEEF. A refusal of the bytes names
 //! the offset and one of the reader's eighteen kinds
 //! ([`UnverifiableReason::InvalidBeef`]), none of which is a size or a count.
-//! This module carries no bound and exports none.
+//! The verifiers here carry no bound.
+//!
+//! # A host's bound on a payment's bytes
+//!
+//! A door that takes a payment's bytes from a request reads at most a
+//! figure of them, [`DEFAULT_PAYMENT_BYTES_LIMIT`] (614,400 bytes, 600 KiB)
+//! unless the host names another, and answers a larger payment
+//! [`UnverifiableReason::SizeNotJudged`] before any of it is parsed or
+//! verified: a bound of the host, not a rule of the chain, and no verdict on
+//! the payment. The Axum gate (`crate::axum_layer`) is such a door; the
+//! verifiers below are called with what it read. An ordinary payment is
+//! about a kilobyte (in 727 real payments the median was 1.2 KB and the
+//! largest 434 KB); a host that must read a larger payment names its figure.
+//! A host is memory-limited.
+//! The figure is provisional: it is read again at this crate's next bsv-rs
+//! pin and raised to the door's natural figure then.
 //!
 //! Order of checks:
 //! 1. a header service is configured, else `NoHeaderService`, before the
@@ -72,6 +87,15 @@ pub const BRC29_PROTOCOL_NAME: &str = "3241645161d8";
 /// The bytes read from a source at a time by the output-only check.
 const CHUNK: usize = 16 * 1024;
 
+/// The most a door reads of a payment's bytes unless the host names another
+/// figure: 614,400 bytes (600 KiB). A larger payment is
+/// [`UnverifiableReason::SizeNotJudged`], answered 413 [`ERR_PAYMENT_SIZE`].
+pub const DEFAULT_PAYMENT_BYTES_LIMIT: usize = 614_400;
+
+/// The code of the 413 answer to [`UnverifiableReason::SizeNotJudged`]: the
+/// payment was not judged, because it is longer than the host reads.
+pub const ERR_PAYMENT_SIZE: &str = "ERR_PAYMENT_SIZE";
+
 /// What a payment verifier answers: six words, never a boolean.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaymentVerdict {
@@ -113,8 +137,10 @@ pub enum PaymentVerdict {
 
 /// Why a payment is [`PaymentVerdict::Unverifiable`].
 ///
-/// No reason is a size or a count: a payment is refused for what its bytes
-/// say, never for how many they are.
+/// The verifiers refuse a payment for what its bytes say, never for how many
+/// they are. [`SizeNotJudged`](Self::SizeNotJudged) is the answer of a door
+/// that reads at most a host's figure of a payment, given before the
+/// verifiers are called: no verdict on the payment.
 ///
 /// Non-exhaustive: a reason may be added in a minor release, so a match on
 /// it carries a catch-all arm. The six words of [`PaymentVerdict`] are the
@@ -186,6 +212,18 @@ pub enum UnverifiableReason {
         /// What the service said.
         reason: String,
     },
+    /// Not judged: the payment is longer than the most this host reads of a
+    /// payment ([`DEFAULT_PAYMENT_BYTES_LIMIT`] unless the host names
+    /// another). A bound of this host, not a rule of the chain, and no
+    /// verdict on the payment; none of it was parsed or verified. Answered
+    /// 413 [`ERR_PAYMENT_SIZE`].
+    SizeNotJudged {
+        /// The payment's length in bytes, where the door knows it; `None`
+        /// where the door read no further than `budget` plus one byte.
+        size: Option<u64>,
+        /// The most this door reads of a payment, in bytes.
+        budget: u64,
+    },
 }
 
 impl UnverifiableReason {
@@ -195,6 +233,12 @@ impl UnverifiableReason {
             self,
             Self::HeaderLookupFailed { .. } | Self::MiningContextUnavailable { .. }
         )
+    }
+
+    /// True for [`SizeNotJudged`](Self::SizeNotJudged): the payment is
+    /// longer than the most this host reads of a payment and was not judged.
+    pub fn is_size_decline(&self) -> bool {
+        matches!(self, Self::SizeNotJudged { .. })
     }
 
     fn invalid(refusal: Refusal) -> Self {
@@ -282,6 +326,17 @@ impl std::fmt::Display for UnverifiableReason {
                     height, reason
                 )
             }
+            Self::SizeNotJudged {
+                size: Some(size),
+                budget,
+            } => write!(
+                f,
+                "Not judged: this payment is {size} bytes, and this host reads at most {budget} bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
+            ),
+            Self::SizeNotJudged { size: None, budget } => write!(
+                f,
+                "Not judged: this payment is more than {budget} bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
+            ),
         }
     }
 }
@@ -802,6 +857,41 @@ fn check_output(
         });
     }
     Ok(paid)
+}
+
+/// A payment's bytes from `source`, at most `budget` of them: `Ok(None)` once
+/// the source gives one byte past `budget`, without pulling again and without
+/// keeping that chunk. Nothing is parsed here. The buffer grows by doubling
+/// and is never reserved past `budget + 1` bytes.
+// Called by the gate, which is behind a feature.
+#[allow(dead_code)]
+pub(crate) async fn read_at_most<S: AsyncByteSource>(
+    source: &mut S,
+    budget: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = source.next_chunk().await? {
+        if chunk.len() > budget - bytes.len() {
+            return Ok(None);
+        }
+        reserve_within(&mut bytes, chunk.len(), budget.saturating_add(1));
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(bytes))
+}
+
+/// Room in `bytes` for `extra` more, growing by doubling as `Vec` does but
+/// never reserving past `ceiling` bytes in all. The caller keeps
+/// `bytes.len() + extra` at or below `ceiling`.
+// Called by the gate, which is behind a feature.
+#[allow(dead_code)]
+fn reserve_within(bytes: &mut Vec<u8>, extra: usize, ceiling: usize) {
+    let need = bytes.len() + extra;
+    if need <= bytes.capacity() {
+        return;
+    }
+    let target = need.max(bytes.capacity().saturating_mul(2)).min(ceiling);
+    bytes.reserve_exact(target - bytes.len());
 }
 
 /// The base URL of a configured header service, or `None` when the value

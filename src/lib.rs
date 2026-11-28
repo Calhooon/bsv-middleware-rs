@@ -37,7 +37,7 @@ pub use payment_core::{
     brc29_locking_script, header_service_url, verify_payment, verify_payment_async,
     verify_payment_output_only, verify_payment_output_only_async, AsyncByteSource,
     HeaderLookupError, HeaderService, Kind, PaymentToVerify, PaymentVerdict, Reason, SpendRefusal,
-    UnverifiableReason,
+    UnverifiableReason, DEFAULT_PAYMENT_BYTES_LIMIT, ERR_PAYMENT_SIZE,
 };
 pub use transport::auth_headers;
 pub use types::{

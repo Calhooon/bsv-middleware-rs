@@ -41,25 +41,42 @@
 //! (`index.ts:297-316`, `:351-376`), so it takes a reused prefix with a new
 //! transaction as a new payment.
 //!
-//! # A payment of any size: the body transport
+//! # The body transport, and the most the gate reads of a payment
 //!
 //! The reference carries the payment in the `x-bsv-payment` header as base64
-//! inside JSON, so the HTTP server's header budget decides how large a
-//! payment can be. This gate reads that transport unchanged, and a second
-//! one for a payment a header cannot carry: the header's JSON names
+//! inside JSON. This gate reads that transport unchanged, and a second one
+//! for a payment a header cannot carry: the header's JSON names
 //! `derivationPrefix` and `derivationSuffix` and no `transaction`, and the
-//! request body is the BEEF's bytes as they are (no base64, no JSON). The
-//! gate streams the body frame by frame through the verifier
-//! ([`verify_payment_async`]): it never waits for the whole body before it
-//! judges, it stops reading at the soonest invalid byte, and it refuses
-//! nothing for its size or its counts. The 402 challenge names both
-//! transports (`x-bsv-payment-transports: header,body`). The body transport
-//! is this crate's own; the reference at the pin has the header alone.
+//! request body is the BEEF's bytes as they are (no base64, no JSON). The 402
+//! challenge names both transports (`x-bsv-payment-transports: header,body`).
+//! The body transport is this crate's own; the reference at the pin has the
+//! header alone.
 //!
-//! The verifier's memory is one element of the BEEF and its index. The gate
-//! itself keeps the bytes it read, because [`VerifiedPayment::transaction`]
-//! hands them to the handler to internalize; the handler's request body is
-//! empty, the body having been the payment.
+//! The gate reads at most [`DEFAULT_PAYMENT_BYTES_LIMIT`] bytes of a payment
+//! (614,400, 600 KiB), or the figure the host names with
+//! [`PaymentGate::with_payment_bytes_limit`], and refuses a larger payment
+//! before any of it is parsed or verified: 413 [`ERR_PAYMENT_SIZE`] with the
+//! body of [`UnverifiableReason::size_decline_body`] (`code`, `description`,
+//! `budget`, and `size` where the gate knows it). A payment in the header is
+//! measured by its decoded length before it is decoded; a payment in the body
+//! is read to its end, at most the figure, and the reading stops at one byte
+//! past it. The bound is on the payment's bytes alone: a request whose payment
+//! travels in the header keeps its body for the handler, of any length. An
+//! ordinary payment is about a kilobyte (in 727 real payments the median was
+//! 1.2 KB and the largest 434 KB); a host that must read a larger payment
+//! names its figure. A host is memory-limited. The figure is provisional: it
+//! is read again at this crate's next bsv-rs pin and raised to the door's
+//! natural figure then.
+//!
+//! The reference's payment middleware names 4 MiB for a body-carried payment
+//! and answers a larger one 413 with `ERR_MALFORMED_PAYMENT` (`[SRC]
+//! ts-stack@57c5f13 packages/middleware/payment-express-middleware/src/index.ts:368`,
+//! `:268-273`). The status here matches; the code differs on purpose (a
+//! payment not judged is not malformed); the default here is lower.
+//!
+//! The handler receives the bytes read in [`VerifiedPayment::transaction`],
+//! to internalize; its request body is empty, the body having been the
+//! payment.
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -86,9 +103,10 @@ use crate::payment::{
     PaymentStorage,
 };
 use crate::payment_core::{
-    brc29_locking_script, verify_payment, verify_payment_async, AsyncByteSource, HeaderService,
-    PaymentToVerify, PaymentVerdict,
+    brc29_locking_script, read_at_most, verify_payment, AsyncByteSource, HeaderService,
+    PaymentToVerify, PaymentVerdict, UnverifiableReason,
 };
+pub use crate::payment_core::{DEFAULT_PAYMENT_BYTES_LIMIT, ERR_PAYMENT_SIZE};
 use crate::types::{AuthContext, StoredPayment};
 
 /// The output a payment is internalized at: the reference internalizes
@@ -114,11 +132,9 @@ struct PaymentHeader {
     transaction: Option<String>,
 }
 
-/// The request body as the verifier's byte source, one frame at a time. The
-/// bytes read are kept for the handler.
+/// The request body as a byte source, one frame at a time.
 struct BodySource {
     body: Body,
-    read: Vec<u8>,
 }
 
 impl AsyncByteSource for BodySource {
@@ -131,7 +147,6 @@ impl AsyncByteSource for BodySource {
                 // A frame that is not data (trailers) carries no payment byte.
                 Some(Ok(frame)) => {
                     if let Ok(data) = frame.into_data() {
-                        self.read.extend_from_slice(&data);
                         return Ok(Some(data.to_vec()));
                     }
                 }
@@ -142,20 +157,22 @@ impl AsyncByteSource for BodySource {
 
 /// The gate's configuration: the server's wallet (the BRC-29 recipient and the
 /// challenge's HMAC key), the price, and the header service (`None` refuses
-/// every payment as a server fault).
+/// every payment as a server fault), and the most it reads of a payment.
 pub struct PaymentGate {
     wallet: ProtoWallet,
     satoshis_required: u64,
     header_service: Option<Arc<dyn HeaderService>>,
     prefixes: Arc<dyn PaymentStorage>,
     prefix_ttl_seconds: u64,
+    payment_bytes_limit: usize,
 }
 
 impl PaymentGate {
     /// A gate charging `satoshis_required` (0 serves without a payment). Its
     /// issued prefixes are kept in this process's memory for
     /// [`DEFAULT_PREFIX_TTL_SECONDS`]; a server of several instances shares
-    /// one store with [`PaymentGate::with_prefix_store`].
+    /// one store with [`PaymentGate::with_prefix_store`]. It reads at most
+    /// [`DEFAULT_PAYMENT_BYTES_LIMIT`] bytes of a payment.
     pub fn new(
         wallet: ProtoWallet,
         satoshis_required: u64,
@@ -167,7 +184,17 @@ impl PaymentGate {
             header_service,
             prefixes: Arc::new(MemoryPaymentStorage::default()),
             prefix_ttl_seconds: DEFAULT_PREFIX_TTL_SECONDS,
+            payment_bytes_limit: DEFAULT_PAYMENT_BYTES_LIMIT,
         }
+    }
+
+    /// The most the gate reads of a payment, in bytes, in the header or the
+    /// body ([`DEFAULT_PAYMENT_BYTES_LIMIT`] unless named here). A larger
+    /// payment is refused before any of it is parsed or verified: 413
+    /// [`ERR_PAYMENT_SIZE`], no verdict on the payment.
+    pub fn with_payment_bytes_limit(mut self, bytes: usize) -> Self {
+        self.payment_bytes_limit = bytes;
+        self
     }
 
     /// The store that records issued prefixes and consumes each once, and
@@ -322,10 +349,22 @@ pub async fn require_payment(
         expected_script: &expected_script,
         required_satoshis: gate.satoshis_required,
     };
-    let headers = gate.header_service.as_deref();
+    // No header service: a server fault, answered before the payment is read.
+    let Some(headers) = gate.header_service.as_deref() else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "ERR_SERVER_MISCONFIGURED",
+            &PaymentVerdict::NoHeaderService.to_string(),
+        );
+    };
+    let budget = gate.payment_bytes_limit;
     let (read, transaction) = match &payment.transaction {
-        // The reference's transport: the transaction in the header.
+        // The reference's transport: the transaction in the header, measured
+        // by its decoded length before it is decoded.
         Some(encoded) => {
+            if let Some(size) = decoded_len(encoded).filter(|size| *size > budget) {
+                return size_declined(Some(size as u64), budget);
+            }
             let Ok(transaction) = STANDARD.decode(encoded) else {
                 return error(
                     StatusCode::BAD_REQUEST,
@@ -333,28 +372,31 @@ pub async fn require_payment(
                     "The payment transaction is not base64.",
                 );
             };
-            let read = verify_payment(&to_verify, &transaction[..], headers).await;
+            let read = verify_payment(&to_verify, &transaction[..], Some(headers)).await;
             (read, transaction)
         }
-        // The body transport: the body is the transaction, streamed.
+        // The body transport: the body is the transaction, read to its end,
+        // at most the figure, before any of it is parsed.
         None => {
             let (parts, body) = request.into_parts();
-            let mut source = BodySource {
-                body,
-                read: Vec::new(),
+            let hint = body.size_hint();
+            if hint.lower() > budget as u64 {
+                return size_declined(hint.exact(), budget);
+            }
+            let mut source = BodySource { body };
+            let transaction = match read_at_most(&mut source, budget).await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return size_declined(None, budget),
+                Err(_) => return unreadable_body(),
             };
-            let read = verify_payment_async(&to_verify, &mut source, headers).await;
             request = Request::from_parts(parts, Body::empty());
-            (read, source.read)
+            let read = verify_payment(&to_verify, &transaction[..], Some(headers)).await;
+            (read, transaction)
         }
     };
     // The source failed (a body cut off in flight): no verdict on the payment.
     let Ok(verdict) = read else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "ERR_INVALID_PAYMENT",
-            "The payment body could not be read.",
-        );
+        return unreadable_body();
     };
     // The six words to HTTP, in one match.
     let description = verdict.to_string();
@@ -466,6 +508,42 @@ async fn challenge(gate: &PaymentGate, code: &str, description: &str) -> Respons
         HeaderValue::from_static(PAYMENT_TRANSPORTS),
     );
     response
+}
+
+/// The length `encoded` decodes to as padded standard base64, or `None`
+/// when it is not a padded length (it is then refused as not base64).
+fn decoded_len(encoded: &str) -> Option<usize> {
+    let bytes = encoded.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let padding = bytes
+        .iter()
+        .rev()
+        .take(2)
+        .take_while(|b| **b == b'=')
+        .count();
+    Some(bytes.len() / 4 * 3 - padding)
+}
+
+/// 413 [`ERR_PAYMENT_SIZE`]: the payment is longer than the gate reads, and
+/// was not judged.
+fn size_declined(size: Option<u64>, budget: usize) -> Response {
+    let reason = UnverifiableReason::SizeNotJudged {
+        size,
+        budget: budget as u64,
+    };
+    let body = reason.size_decline_body().unwrap_or_default();
+    (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(body)).into_response()
+}
+
+/// 400: the body failed in flight (a body cut off): no verdict on the payment.
+fn unreadable_body() -> Response {
+    error(
+        StatusCode::BAD_REQUEST,
+        "ERR_INVALID_PAYMENT",
+        "The payment body could not be read.",
+    )
 }
 
 /// The reference's error body (`index.ts:124-137`).

@@ -135,8 +135,37 @@ pub use crate::payment_core::{
     brc29_locking_script, header_service_url, verify_payment, verify_payment_async,
     verify_payment_output_only, verify_payment_output_only_async, AsyncByteSource,
     HeaderLookupError, HeaderService, Kind, PaymentToVerify, PaymentVerdict, Reason, SpendRefusal,
-    UnverifiableReason, BRC29_PROTOCOL_NAME,
+    UnverifiableReason, BRC29_PROTOCOL_NAME, DEFAULT_PAYMENT_BYTES_LIMIT, ERR_PAYMENT_SIZE,
 };
+
+impl UnverifiableReason {
+    /// The JSON body of the 413 [`ERR_PAYMENT_SIZE`] answer, for a size
+    /// decline alone (`None` for every other reason): `code`, `description`,
+    /// `budget` (the most the door reads of a payment, bytes) and `size` (the
+    /// payment's bytes where the door knows them, else absent).
+    ///
+    /// The description is the reason's text: "Not judged: this payment is
+    /// {size} bytes, and this host reads at most {budget} bytes of a payment:
+    /// a bound of this host, not a rule of the chain, and no verdict on the
+    /// payment. Pay with other coins. If this payment's size is unconfirmed
+    /// ancestry, it will be smaller after the next block." (With the size not
+    /// known: "this payment is more than {budget} bytes, the most this host
+    /// reads of a payment".)
+    pub fn size_decline_body(&self) -> Option<serde_json::Value> {
+        let UnverifiableReason::SizeNotJudged { size, budget } = self else {
+            return None;
+        };
+        let mut body = serde_json::json!({
+            "code": ERR_PAYMENT_SIZE,
+            "description": self.to_string(),
+            "budget": budget,
+        });
+        if let Some(size) = size {
+            body["size"] = serde_json::json!(size);
+        }
+        Some(body)
+    }
+}
 
 /// Builds the 402 Payment Required response headers.
 ///
@@ -205,6 +234,40 @@ mod tests {
         assert_eq!(headers[1].1, "1000");
         assert_eq!(headers[2].1, "test-prefix");
         assert_eq!(headers[3].1, "header");
+    }
+
+    #[test]
+    fn the_size_decline_body_names_the_code_the_budget_and_the_size_where_known() {
+        let known = UnverifiableReason::SizeNotJudged {
+            size: Some(614_401),
+            budget: 614_400,
+        };
+        assert!(known.is_size_decline());
+        assert_eq!(
+            known.size_decline_body().unwrap(),
+            serde_json::json!({
+                "code": "ERR_PAYMENT_SIZE",
+                "description": "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.",
+                "budget": 614_400,
+                "size": 614_401,
+            })
+        );
+        let unknown = UnverifiableReason::SizeNotJudged {
+            size: None,
+            budget: 614_400,
+        };
+        assert_eq!(
+            unknown.size_decline_body().unwrap(),
+            serde_json::json!({
+                "code": "ERR_PAYMENT_SIZE",
+                "description": "Not judged: this payment is more than 614400 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.",
+                "budget": 614_400,
+            })
+        );
+        assert!(!unknown.is_server_side());
+        assert!(!UnverifiableReason::NoProof.is_size_decline());
+        assert_eq!(UnverifiableReason::NoProof.size_decline_body(), None);
+        assert_eq!(DEFAULT_PAYMENT_BYTES_LIMIT, 614_400);
     }
 
     #[test]
