@@ -1,6 +1,6 @@
 [package]
 name = "bsv-middleware-rs"
-version = "0.6.5"
+version = "0.6.6"
 edition = "2021"
 authors = ["John Calhoun <dev@calhounjohn.com>"]
 description = "Framework-agnostic BRC-31 authentication and BRC-29 payment middleware for BSV"
@@ -30,6 +30,10 @@ thiserror = "2"
 # Encoding
 hex = "0.4"
 base64 = "0.22"
+
+# The constant-time comparison of a 32-byte derivation prefix's tag (the
+# shape issued before 0.6.6); bsv-rs depends on the same `subtle = "2.5"`.
+subtle = "2.5"
 
 # Random bytes for nonce generation
 getrandom = "0.4"
