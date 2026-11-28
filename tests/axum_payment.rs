@@ -14,7 +14,8 @@ use axum::routing::post;
 use axum::Router;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use bsv_middleware_rs::axum_layer::{
-    require_payment, MemoryPaymentStorage, PaymentGate, VerifiedPayment, PAYMENT_TRANSPORTS,
+    require_payment, MemoryPaymentStorage, PaymentGate, VerifiedPayment,
+    DEFAULT_PAYMENT_BYTES_LIMIT, ERR_PAYMENT_SIZE, PAYMENT_TRANSPORTS,
 };
 use bsv_middleware_rs::payment::{
     create_derivation_prefix, payment_headers, verify_derivation_prefix,
@@ -132,7 +133,17 @@ fn gate(server: ProtoWallet, price: u64, headers: Option<Arc<dyn HeaderService>>
 }
 
 fn app(headers: Option<Arc<dyn HeaderService>>) -> App {
-    let gate = Arc::new(gate(wallet(SERVER_KEY), PRICE, headers));
+    app_reading(headers, None)
+}
+
+/// [`app`] with the gate reading at most `limit` bytes of a payment (`None`:
+/// the gate's default).
+fn app_reading(headers: Option<Arc<dyn HeaderService>>, limit: Option<usize>) -> App {
+    let mut gate = gate(wallet(SERVER_KEY), PRICE, headers);
+    if let Some(limit) = limit {
+        gate = gate.with_payment_bytes_limit(limit);
+    }
+    let gate = Arc::new(gate);
     let served = Arc::new(AtomicUsize::new(0));
     let count = served.clone();
     let router = Router::new()
@@ -618,7 +629,7 @@ async fn a_payment_in_the_body_is_streamed_verified_and_served() {
 }
 
 #[tokio::test]
-async fn a_payment_over_four_mebibytes_in_the_body_is_served() {
+async fn a_payment_over_four_mebibytes_in_the_body_is_served_under_a_hosts_figure() {
     let prefix = prefix();
     let (beef, root) = chain_beef(
         1,
@@ -627,7 +638,7 @@ async fn a_payment_over_four_mebibytes_in_the_body_is_served() {
         4 * 1024 * 1024,
     );
     assert!(beef.len() > 4 * 1024 * 1024);
-    let app = app(headers_answering_root(&root));
+    let app = app_reading(headers_answering_root(&root), Some(8 * 1024 * 1024));
     let (status, _, body) = send_with_body(
         &app,
         Some(&identity(SENDER_KEY)),
@@ -711,8 +722,9 @@ async fn an_invalid_body_is_400_naming_the_offset_and_the_kind() {
 }
 
 #[tokio::test]
-async fn the_reading_stops_at_the_invalid_byte() {
-    // A bad version word, then a body that would fail if it were read on.
+async fn the_body_is_read_to_its_end_within_the_figure_before_it_is_judged() {
+    // A bad version word in the first piece; the third is read before the
+    // payment is judged.
     let polled_past = Arc::new(AtomicBool::new(false));
     let flag = polled_past.clone();
     let pieces = futures::stream::iter(0..3).map(move |i| {
@@ -733,7 +745,178 @@ async fn the_reading_stops_at_the_invalid_byte() {
     let description = body["description"].as_str().unwrap();
     assert!(description.contains("offset 0"), "{description}");
     assert!(description.contains("BadVersion"), "{description}");
-    assert!(!polled_past.load(Ordering::SeqCst), "read past the refusal");
+    assert!(
+        polled_past.load(Ordering::SeqCst),
+        "judged before the body was read"
+    );
+}
+
+// ---- the most the gate reads of a payment ----
+
+/// A valid payment paying `prefix` of exactly `len` bytes, and its root.
+fn payment_of_length(prefix: &str, len: usize) -> (Vec<u8>, String) {
+    let script = payer_script(SENDER_KEY, prefix);
+    let (probe, _) = chain_beef(1, PRICE, &script, 100_000);
+    let padding = 100_000 + len - probe.len();
+    let (beef, root) = chain_beef(1, PRICE, &script, padding);
+    assert_eq!(beef.len(), len);
+    (beef, root)
+}
+
+/// The 413 body, pinned: the size known or not.
+fn size_decline(size: Option<usize>, budget: usize) -> Value {
+    match size {
+        Some(size) => json!({
+            "code": "ERR_PAYMENT_SIZE",
+            "budget": budget,
+            "size": size,
+            "description": format!(
+                "Not judged: this payment is {size} bytes, and this host reads at most {budget} bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
+            ),
+        }),
+        None => json!({
+            "code": "ERR_PAYMENT_SIZE",
+            "budget": budget,
+            "description": format!(
+                "Not judged: this payment is more than {budget} bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
+            ),
+        }),
+    }
+}
+
+/// A header service that records the heights it is asked, and answers `root`.
+fn recording_headers(root: &str) -> Arc<StubHeaders> {
+    Arc::new(StubHeaders(Ok(root.to_string()), Mutex::new(Vec::new())))
+}
+
+#[test]
+fn the_default_figure_is_600_kib() {
+    assert_eq!(DEFAULT_PAYMENT_BYTES_LIMIT, 614_400);
+    assert_eq!(ERR_PAYMENT_SIZE, "ERR_PAYMENT_SIZE");
+}
+
+#[tokio::test]
+async fn a_payment_of_exactly_the_figure_is_read_and_served() {
+    let prefix = prefix();
+    let (beef, root) = payment_of_length(&prefix, DEFAULT_PAYMENT_BYTES_LIMIT);
+    for body in [in_pieces(&beef, 64 * 1024), Body::from(beef.clone())] {
+        issued(prefix.clone());
+        let app = app(headers_answering_root(&root));
+        let (status, _, body) = send_with_body(
+            &app,
+            Some(&identity(SENDER_KEY)),
+            Some(body_payment_header(&prefix)),
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["tx_len"], DEFAULT_PAYMENT_BYTES_LIMIT);
+        assert_eq!(app.served.load(Ordering::SeqCst), 1);
+    }
+    // The same payment in the header.
+    issued(prefix.clone());
+    let app = app(headers_answering_root(&root));
+    let (status, _, body) = send(
+        &app,
+        Some(&identity(SENDER_KEY)),
+        Some(payment_header(&prefix, &beef)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tx_len"], DEFAULT_PAYMENT_BYTES_LIMIT);
+}
+
+#[tokio::test]
+async fn one_byte_over_the_figure_is_413_with_the_pinned_body_and_never_parsed() {
+    let over = DEFAULT_PAYMENT_BYTES_LIMIT + 1;
+    let prefix = prefix();
+    let (beef, root) = payment_of_length(&prefix, over);
+    // Bytes no BEEF reader would pass (a bad version word at offset 0): a
+    // parse would answer 400, the bound answers 413 first.
+    let garbage = vec![0x07u8; over];
+    let cases: [(Body, Option<String>, Option<usize>); 5] = [
+        // Streamed, its length unknown until one byte past the figure.
+        (in_pieces(&beef, 64 * 1024), None, None),
+        (in_pieces(&garbage, 4096), None, None),
+        // A body of a known length.
+        (Body::from(beef.clone()), None, Some(over)),
+        (Body::from(garbage.clone()), None, Some(over)),
+        // In the header, measured before it is decoded.
+        (
+            Body::empty(),
+            Some(payment_header(&prefix, &beef)),
+            Some(over),
+        ),
+    ];
+    for (body, header, size) in cases {
+        let headers = recording_headers(&root);
+        let app = app(Some(headers.clone()));
+        let payment = header.unwrap_or_else(|| body_payment_header(&prefix));
+        let (status, _, answer) =
+            send_with_body(&app, Some(&identity(SENDER_KEY)), Some(payment), body).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{answer}");
+        assert_eq!(answer, size_decline(size, DEFAULT_PAYMENT_BYTES_LIMIT));
+        assert!(headers.1.lock().unwrap().is_empty(), "a header was asked");
+        assert_eq!(app.served.load(Ordering::SeqCst), 0);
+    }
+    // The prefix was not consumed: the same payment under a host's larger
+    // figure is served.
+    let app = app_reading(headers_answering_root(&root), Some(over));
+    let (status, _, body) = send_with_body(
+        &app,
+        Some(&identity(SENDER_KEY)),
+        Some(body_payment_header(&prefix)),
+        in_pieces(&beef, 64 * 1024),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tx_len"], over);
+}
+
+#[tokio::test]
+async fn a_hosts_larger_figure_admits_it_and_a_smaller_one_refuses() {
+    let prefix = prefix();
+    let (beef, root) = payment_of_length(&prefix, DEFAULT_PAYMENT_BYTES_LIMIT + 1);
+    let app = app_reading(headers_answering_root(&root), Some(1024 * 1024));
+    let (status, _, body) = send(
+        &app,
+        Some(&identity(SENDER_KEY)),
+        Some(payment_header(&prefix, &beef)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tx_len"], DEFAULT_PAYMENT_BYTES_LIMIT + 1);
+    // A host's smaller figure is the one in force.
+    let prefix = self::prefix();
+    let (beef, root) = chain_beef(3, PRICE, &payer_script(SENDER_KEY, &prefix), 0);
+    let app = app_reading(headers_answering_root(&root), Some(beef.len() - 1));
+    let (status, _, body) = send_with_body(
+        &app,
+        Some(&identity(SENDER_KEY)),
+        Some(body_payment_header(&prefix)),
+        in_pieces(&beef, 7),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body, size_decline(None, beef.len() - 1));
+}
+
+#[tokio::test]
+async fn a_large_request_beside_a_small_payment_is_untouched() {
+    let prefix = prefix();
+    let (beef, root) = chain_beef(3, PRICE, &payer_script(SENDER_KEY, &prefix), 0);
+    let request_body = vec![0x5Au8; 2 * DEFAULT_PAYMENT_BYTES_LIMIT];
+    let app = app(headers_answering_root(&root));
+    let (status, _, body) = send_with_body(
+        &app,
+        Some(&identity(SENDER_KEY)),
+        Some(payment_header(&prefix, &beef)),
+        Body::from(request_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tx_len"], beef.len());
+    assert_eq!(app.served.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

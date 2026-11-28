@@ -4,9 +4,9 @@ Framework-independent BRC-31 authentication and BRC-29 payment middleware for
 BSV, with an optional Axum payment gate. Supply storage and a header service;
 the crate supplies protocol verification.
 
-The release of record is the tag **v0.5.0**, published on crates.io as
-**0.5.0** (the same version; `Cargo.toml` says 0.5.0). It depends on
-**bsv-rs 0.7.0** by caret, and the re-exported bsv-rs types come from that
+This tree is **0.6.5** (`Cargo.toml` says 0.6.5); each release is the tag
+`v<version>`, published on crates.io as the same version. It depends on
+**bsv-rs 0.8.12** by caret, and the re-exported bsv-rs types come from that
 line, so a consumer moves bsv-rs and this crate together.
 [CHANGELOG.md](CHANGELOG.md) records each release; the repository's Releases
 page carries one Release per tag.
@@ -15,7 +15,7 @@ page carries one Release per tag.
 
 ```toml
 [dependencies]
-bsv-middleware-rs = { version = "0.5.0", features = ["axum"] }
+bsv-middleware-rs = { version = "0.6.5", features = ["axum"] }
 ```
 
 The `axum` feature (off by default) adds the Axum 0.8 gate in `axum_layer`.
@@ -55,8 +55,27 @@ The `axum` feature exports `PaymentGate`, `require_payment` and
 `VerifiedPayment`. The gate runs after authentication (it reads the request's
 `AuthContext`) and before the handler. It accepts the payment in the
 `x-bsv-payment` header or, when that header names no `transaction`, as the
-request body, which it streams through `verify_payment_async`; the 402
+request body, which it reads and verifies; the 402
 challenge names both transports (`x-bsv-payment-transports: header,body`).
+The gate reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes of a payment
+(614,400, 600 KiB), in the header or the body, or the figure the host names
+with `PaymentGate::with_payment_bytes_limit`; a larger payment is refused
+before any of it is parsed or verified, 413 `ERR_PAYMENT_SIZE` with
+`budget` (the figure in force), `size` where known, and a `description`
+that says it was not judged: a bound of this host, not a rule of the chain,
+and no verdict on the payment (`UnverifiableReason::SizeNotJudged`,
+`is_size_decline()`, `size_decline_body()`). The bound is on the payment's
+bytes alone; a request whose payment is in the header keeps its body. An
+ordinary payment is about a kilobyte (in 727 real payments the median was
+1.2 KB and the largest 434 KB); a host that must read a larger payment names
+its figure. A host is memory-limited. The figure is provisional: it is read
+again at this crate's next bsv-rs pin and raised to the door's natural figure
+then. The reference's payment middleware names 4 MiB for a body-carried
+payment and answers a larger one 413 with `ERR_MALFORMED_PAYMENT`
+(ts-stack@57c5f13
+`packages/middleware/payment-express-middleware/src/index.ts:368`,
+`:268-273`); the status here matches, the code differs on purpose (not
+judged is not malformed), and the default here is lower.
 Underpaid and wrong-script payments get a 402 with a fresh challenge, a
 server-side `Unverifiable` gets 503, `NoHeaderService` gets 500, and other
 refusals get 400. The gate does not internalize the payment: the handler

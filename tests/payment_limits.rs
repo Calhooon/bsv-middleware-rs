@@ -405,7 +405,8 @@ fn an_atomic_subject_the_beef_does_not_carry_is_refused() {
     );
 }
 
-/// The crate's sources name no bound on a payment's bytes or counts.
+/// The crate's sources name none of these bounds on a payment's bytes or
+/// counts; the one figure they name is the door's, `DEFAULT_PAYMENT_BYTES_LIMIT`.
 #[test]
 fn the_crate_names_no_payment_bound() {
     let sources = [
