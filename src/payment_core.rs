@@ -1797,6 +1797,47 @@ mod tests {
         full(&beef, OP_TRUE, &StubHeaders::answering(HEIGHT, Ok(root))).await
     }
 
+    /// The default evaluation mode of bsv-rs 0.9: an unlocking script must be
+    /// push-only at a transaction version of 1 or below alone, and the
+    /// Chronicle opcodes run at every version.
+    #[tokio::test]
+    async fn the_door_judges_spends_by_the_default_mode_of_bsv_rs_0_9() {
+        // An unlocking script of OP_NOP over an OP_TRUE lock.
+        let parent = funding_paying(OP_TRUE.to_vec());
+        for (version, accepted) in [(1, false), (2, true)] {
+            let mut subject = spending(&parent, &[(PRICE, OP_TRUE.to_vec())]);
+            subject.set_version(version);
+            subject.inputs_mut()[0].unlocking_script =
+                Some(UnlockingScript::from_binary(&[0x61]).unwrap());
+            let verdict = spent_from_proven(&parent, &subject).await;
+            if accepted {
+                assert_eq!(verdict, PaymentVerdict::Verified { satoshis: PRICE });
+            } else {
+                assert!(
+                    matches!(
+                        verdict,
+                        PaymentVerdict::Unverifiable(UnverifiableReason::SpendRefused {
+                            why: SpendRefusal::Script(_),
+                            ..
+                        })
+                    ),
+                    "version {version}: {verdict:?}"
+                );
+            }
+        }
+        // OP_NOP OP_1 OP_2MUL OP_2 OP_EQUAL, spent with an empty unlock.
+        let parent = funding_paying(vec![0x61, 0x51, 0x8d, 0x52, 0x87]);
+        for version in [1, 2] {
+            let mut subject = spending(&parent, &[(PRICE, OP_TRUE.to_vec())]);
+            subject.set_version(version);
+            assert_eq!(
+                spent_from_proven(&parent, &subject).await,
+                PaymentVerdict::Verified { satoshis: PRICE },
+                "version {version}"
+            );
+        }
+    }
+
     /// Each input's script runs under 32,000,000 bytes per stack: a spend
     /// whose stacks would pass it (two elements of 2^24 bytes, then one of
     /// 2^25) is declined as a resource, and one that stays under it (one
