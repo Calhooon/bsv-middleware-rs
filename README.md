@@ -4,9 +4,9 @@ Framework-independent BRC-31 authentication and BRC-29 payment middleware for
 BSV, with an optional Axum payment gate. Supply storage and a header service;
 the crate supplies protocol verification.
 
-This tree is **0.6.7** (`Cargo.toml` says 0.6.7); each release is the tag
+This tree is **0.7.0** (`Cargo.toml` says 0.7.0); each release is the tag
 `v<version>`, published on crates.io as the same version. It depends on
-**bsv-rs 0.8.15** by caret, and the re-exported bsv-rs types come from that
+**bsv-rs 0.9** by caret, and the re-exported bsv-rs types come from that
 line, so a consumer moves bsv-rs and this crate together.
 [CHANGELOG.md](CHANGELOG.md) records each release; the repository's Releases
 page carries one Release per tag.
@@ -15,7 +15,7 @@ page carries one Release per tag.
 
 ```toml
 [dependencies]
-bsv-middleware-rs = { version = "0.6.7", features = ["axum"] }
+bsv-middleware-rs = { version = "0.7.0", features = ["axum"] }
 ```
 
 The `axum` feature (off by default) adds the Axum 0.8 gate in `axum_layer`.

@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.7.0] - 2026-12-05
+
+- Builds on bsv-rs 0.9 (`bsv-rs = "0.9"` by caret; 0.9.1 resolves; the features unchanged: `auth`, `wallet`, `transaction`).
+- Breaking by the dependency: the re-exported bsv-rs types (`Kind`, `Reason`, `AsyncByteSource`, `MiningCheck`, `SpendRefusal`) and `From<bsv_rs::Error>` now come from bsv-rs 0.9; a consumer moves bsv-rs and this crate together. `Kind`, `Reason`, `MiningCheck` and `SpendRefusal` are `#[non_exhaustive]` there: a match on one ends in a wildcard arm. No public item of this crate is added, removed or changed in signature.
+- The payment door (`verify_payment`, `verify_payment_async`, and the Axum gate through them) runs each input's script under a memory budget of 32,000,000 bytes per stack, one step's working memory included. A spend that would pass it is `Unverifiable(SpendRefused)` with `SpendRefusal::Resource`, declined before the allocation, no verdict on the script.
+- The reader's `NotJudged` verdict, a local decline of the reader, is `Unverifiable(SpendRefused)` with `SpendRefusal::NotJudged`; this crate sets no work budget and no chain parameters, so its doors do not meet it. A reader verdict this crate does not read is an `Err` of `verify_payment` and `verify_payment_async`, never an acceptance.
+- The door's spends are judged by bsv-rs 0.9's default evaluation mode: an unlocking script must be push-only at a transaction version of 1 or below (a version-2 spend whose unlocking script is not push-only is judged by its scripts), and the ten Chronicle opcodes (`OP_2MUL`, `OP_2DIV`, `OP_VER`, `OP_VERIF`, `OP_VERNOTIF`, `OP_SUBSTR`, `OP_LEFT`, `OP_RIGHT`, `OP_LSHIFTNUM`, `OP_RSHIFTNUM`) run at every transaction version. A splice operand is bounded at nine bytes and `int64`. Pinned by `the_door_judges_spends_by_the_default_mode_of_bsv_rs_0_9`.
+- The reader judges a BEEF whatever the order of its entries: a child written before its parent is held until the parent is read.
+- Tests build their fixtures through bsv-rs 0.9's `Txid`, the transaction's doors (`inputs_mut`, `outputs`, `set_version`) and the BEEF writers' `Result`. The 22 BRC-29 vectors are unchanged.
+
 ## [0.6.7] - 2026-11-28
 
 - bsv-rs floor 0.8.15 (`bsv-rs = "0.8.15"` by caret, from `"0.8.12"`; the features unchanged: `auth`, `wallet`, `transaction`): a caller's lock can no longer hold this crate on a bsv-rs below 0.8.15. No code change in this crate, no wire change.
