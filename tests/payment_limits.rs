@@ -359,7 +359,7 @@ async fn a_root_the_headers_do_not_carry_is_a_mismatch_at_any_size() {
 async fn the_output_check_reads_the_declared_atomic_subject() {
     let (honest, roots) = chain_atomic(3, 0);
     let mut beef = Beef::from_binary(&honest).expect("honest BEEF");
-    let subject = beef.atomic_txid.clone().expect("Atomic subject");
+    let subject = beef.atomic_txid.expect("Atomic subject");
     // A retained descendant that underpays, framed by hand after the
     // declared subject: bsv-rs 0.8.1's `to_binary_atomic` writes the
     // subject's closure and would drop it. The Atomic prefix, then the V2
