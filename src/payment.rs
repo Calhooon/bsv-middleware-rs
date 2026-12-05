@@ -97,6 +97,9 @@ pub fn create_derivation_prefix(wallet: &ProtoWallet) -> Result<String> {
         protocol_id: Protocol::new(SecurityLevel::Counterparty, PREFIX_PROTOCOL),
         key_id: STANDARD.encode(random_bytes),
         counterparty: None,
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
     })?;
 
     // Nonce = base64(random || the whole HMAC)
@@ -135,6 +138,9 @@ pub fn verify_derivation_prefix(wallet: &ProtoWallet, nonce: &str) -> Result<boo
                 protocol_id: Protocol::new(SecurityLevel::Counterparty, PREFIX_PROTOCOL),
                 key_id: STANDARD.encode(random_bytes),
                 counterparty: None,
+                privileged: None,
+                privileged_reason: None,
+                seek_permission: None,
             }) {
                 Ok(result) => Ok(result.valid),
                 Err(bsv_rs::Error::WalletError(message)) if message == HMAC_MISMATCH => Ok(false),
@@ -163,6 +169,9 @@ fn verify_prefix_issued_before_0_6_6(wallet: &ProtoWallet, nonce_bytes: &[u8]) -
         protocol_id: Protocol::new(SecurityLevel::Silent, PREFIX_PROTOCOL),
         key_id: STANDARD.encode(random_bytes),
         counterparty: None,
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
     })?;
     Ok(bool::from(hmac_result.hmac[..16].ct_eq(claimed_tag)))
 }
@@ -272,6 +281,9 @@ mod tests {
                 protocol_id: Protocol::new(level, "server hmac"),
                 key_id: STANDARD.encode(random_bytes),
                 counterparty: None,
+                privileged: None,
+                privileged_reason: None,
+                seek_permission: None,
             })
             .unwrap();
         let mut nonce_bytes = random_bytes.to_vec();
@@ -293,6 +305,9 @@ mod tests {
                 protocol_id: Protocol::new(SecurityLevel::Silent, "server hmac"),
                 key_id: STANDARD.encode(random_bytes),
                 counterparty: None,
+                privileged: None,
+                privileged_reason: None,
+                seek_permission: None,
             })
             .unwrap();
 
@@ -334,6 +349,9 @@ mod tests {
                 protocol_id: Protocol::new(SecurityLevel::Counterparty, "server hmac"),
                 key_id: STANDARD.encode(random_bytes),
                 counterparty: None,
+                privileged: None,
+                privileged_reason: None,
+                seek_permission: None,
             })
             .unwrap();
         assert_eq!(tag, expected.hmac.as_slice());

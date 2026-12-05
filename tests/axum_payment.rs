@@ -25,7 +25,7 @@ use bsv_middleware_rs::{AuthContext, HeaderLookupError, HeaderService, PaymentSt
 use bsv_rs::primitives::{sha256d, to_var_int, PrivateKey, PublicKey};
 use bsv_rs::script::LockingScript;
 use bsv_rs::transaction::{
-    Beef, MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput,
+    Beef, MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput, Txid,
 };
 use bsv_rs::wallet::{
     Counterparty, CreateHmacArgs, GetPublicKeyArgs, ProtoWallet, Protocol, SecurityLevel,
@@ -68,6 +68,9 @@ fn payer_script(payer: &str, prefix: &str) -> Vec<u8> {
             key_id: Some(format!("{} {}", prefix, SUFFIX)),
             counterparty: Some(Counterparty::Other(wallet(SERVER_KEY).identity_key())),
             for_self: Some(false),
+            privileged: None,
+            privileged_reason: None,
+            seek_permission: None,
         })
         .unwrap();
     p2pkh(&PublicKey::from_hex(&derived.public_key).unwrap().hash160())
@@ -84,7 +87,7 @@ fn proven_beef(satoshis: u64, script: &[u8]) -> (Vec<u8>, String) {
 fn proven_beef_at(height: u32, satoshis: u64, script: &[u8]) -> (Vec<u8>, String) {
     let mut tx = Transaction::new();
     tx.add_input(TransactionInput {
-        source_txid: Some(format!("{:064x}", height)),
+        source_txid: Some(Txid::from_hex(&format!("{:064x}", height)).unwrap()),
         source_output_index: 0,
         ..Default::default()
     })
@@ -95,15 +98,11 @@ fn proven_beef_at(height: u32, satoshis: u64, script: &[u8]) -> (Vec<u8>, String
     ))
     .unwrap();
     let txid = tx.id();
-    let bump = MerklePath::new(
-        height,
-        vec![vec![MerklePathLeaf::new_txid(0, txid.clone())]],
-    )
-    .unwrap();
+    let bump = MerklePath::new(height, vec![vec![MerklePathLeaf::new_txid(0, tx.txid())]]).unwrap();
     let mut beef = Beef::new();
     beef.merge_bump(bump);
     beef.merge_transaction(tx);
-    (beef.to_binary(), txid)
+    (beef.to_binary().unwrap(), txid)
 }
 
 /// Answers one root at `HEIGHT`, or fails every lookup.
@@ -1081,8 +1080,11 @@ async fn all_22_vector_cases_reach_the_axum_door() {
         let script =
             bsv_middleware_rs::brc29_locking_script(&server, &prefix, suffix, sender).unwrap();
         let mut tx = Transaction::new();
-        tx.add_input(TransactionInput::new("11".repeat(32), 0))
-            .unwrap();
+        tx.add_input(TransactionInput::new(
+            Txid::from_hex(&"11".repeat(32)).unwrap(),
+            0,
+        ))
+        .unwrap();
         for output in case["transaction"]["outputs"].as_array().unwrap() {
             let original = output["locking_script"].as_str().unwrap();
             let locking = if original == case["expected_locking_script"].as_str().unwrap() {
@@ -1100,11 +1102,8 @@ async fn all_22_vector_cases_reach_the_axum_door() {
         let mut beef = Beef::new();
         if !case["transaction"]["proof"].is_null() {
             beef.merge_bump(
-                MerklePath::new(
-                    HEIGHT,
-                    vec![vec![MerklePathLeaf::new_txid(0, root.clone())]],
-                )
-                .unwrap(),
+                MerklePath::new(HEIGHT, vec![vec![MerklePathLeaf::new_txid(0, tx.txid())]])
+                    .unwrap(),
             );
         }
         beef.merge_transaction(tx);
@@ -1141,7 +1140,7 @@ async fn all_22_vector_cases_reach_the_axum_door() {
             )
             .layer(axum::middleware::from_fn_with_state(gate, require_payment));
         let app = App { router, served };
-        let payment = json!({"derivationPrefix": prefix, "derivationSuffix": suffix, "transaction": B64.encode(beef.to_binary())}).to_string();
+        let payment = json!({"derivationPrefix": prefix, "derivationSuffix": suffix, "transaction": B64.encode(beef.to_binary().unwrap())}).to_string();
         let (status, _, body) = send(&app, Some(sender), Some(payment)).await;
         let expected = match word {
             "Verified" => StatusCode::OK,
@@ -1209,6 +1208,9 @@ fn prefix_as_0_6_5_made_it(wallet: &ProtoWallet) -> String {
             protocol_id: Protocol::new(SecurityLevel::Silent, "server hmac"),
             key_id: B64.encode(random_bytes),
             counterparty: None,
+            privileged: None,
+            privileged_reason: None,
+            seek_permission: None,
         })
         .unwrap();
     let hmac_prefix: Vec<u8> = hmac_result.hmac.into_iter().take(16).collect();

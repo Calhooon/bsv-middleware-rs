@@ -393,6 +393,9 @@ pub fn brc29_locking_script(
             key_id: Some(format!("{} {}", derivation_prefix, derivation_suffix)),
             counterparty: Some(Counterparty::Other(sender)),
             for_self: Some(true),
+            privileged: None,
+            privileged_reason: None,
+            seek_permission: None,
         })
         .map_err(derivation)?;
     let hash = PublicKey::from_hex(&derived.public_key)
@@ -420,8 +423,9 @@ pub fn brc29_locking_script(
 /// The source is read inside this future, before the first header is asked:
 /// a `Read` that blocks holds the task while it does.
 ///
-/// `Err` is the source's failure. It says nothing about the payment and is
-/// never an acceptance.
+/// `Err` is the source's failure, or a verdict of the BEEF reader this crate
+/// does not read (one a later bsv-rs adds). It says nothing about the payment
+/// and is never an acceptance.
 ///
 /// It reads bytes of any size; the caller bounds what it hands over (the
 /// Axum gate does).
@@ -439,7 +443,7 @@ pub async fn verify_payment<R: Read>(
         tap: &mut tap,
     };
     let verdict = verify_stream(source, RootsAskedAfter, None)?;
-    Ok(tap.conclude(verdict, headers).await)
+    tap.conclude(verdict, headers).await
 }
 
 /// [`verify_payment`] over a source that yields its chunks asynchronously
@@ -469,7 +473,7 @@ pub async fn verify_payment_async<S: AsyncByteSource>(
             bsv_rs::transaction::beef_stream::AsyncVerifyError::Source(e) => e,
             other => std::io::Error::other(other.to_string()),
         })?;
-    Ok(tap.conclude(verdict, headers).await)
+    tap.conclude(verdict, headers).await
 }
 
 /// The output check alone: no header service, no BEEF structure, no spends,
@@ -631,13 +635,13 @@ impl<'p> Tap<'p> {
         match element {
             Element::Bump(bump) => {
                 if bump.block_height > u64::from(u32::MAX) && self.beyond_headers.is_none() {
-                    self.beyond_headers = Some(Refusal {
-                        offset: bump.offset,
-                        reason: Reason::RootNotCarried {
+                    self.beyond_headers = Some(Refusal::new(
+                        bump.offset,
+                        Reason::RootNotCarried {
                             height: bump.block_height,
                             root: bump.root,
                         },
-                    });
+                    ));
                 }
             }
             Element::Tx {
@@ -662,7 +666,11 @@ impl<'p> Tap<'p> {
     }
 
     /// The six words over the reader's verdict.
-    async fn conclude(self, verdict: Verdict, headers: &dyn HeaderService) -> PaymentVerdict {
+    async fn conclude(
+        self,
+        verdict: Verdict,
+        headers: &dyn HeaderService,
+    ) -> std::io::Result<PaymentVerdict> {
         let Tap {
             paid,
             unanchored,
@@ -677,23 +685,27 @@ impl<'p> Tap<'p> {
                 input,
                 check,
             } => {
-                return PaymentVerdict::Unverifiable(UnverifiableReason::MiningContextUnavailable {
-                    offset,
-                    txid: display_hex(&txid),
-                    input,
-                    check,
-                })
+                return Ok(PaymentVerdict::Unverifiable(
+                    UnverifiableReason::MiningContextUnavailable {
+                        offset,
+                        txid: display_hex(&txid),
+                        input,
+                        check,
+                    },
+                ))
             }
             Verdict::Invalid {
                 offset,
                 kind,
                 reason,
             } => {
-                return PaymentVerdict::Unverifiable(UnverifiableReason::InvalidBeef {
-                    offset,
-                    kind,
-                    reason,
-                })
+                return Ok(PaymentVerdict::Unverifiable(
+                    UnverifiableReason::InvalidBeef {
+                        offset,
+                        kind,
+                        reason,
+                    },
+                ))
             }
             Verdict::SpendRefused {
                 offset,
@@ -701,24 +713,56 @@ impl<'p> Tap<'p> {
                 input,
                 why,
             } => {
-                return PaymentVerdict::Unverifiable(UnverifiableReason::SpendRefused {
-                    offset,
-                    txid: display_hex(&txid),
-                    input,
-                    why,
-                })
+                return Ok(PaymentVerdict::Unverifiable(
+                    UnverifiableReason::SpendRefused {
+                        offset,
+                        txid: display_hex(&txid),
+                        input,
+                        why,
+                    },
+                ))
+            }
+            // A local decline of the reader (its work budget, its scope): the
+            // input's refusal, as the reader's own `SpendRefusal::NotJudged`.
+            Verdict::NotJudged {
+                offset,
+                txid,
+                input,
+                cause,
+            } => {
+                return Ok(PaymentVerdict::Unverifiable(
+                    UnverifiableReason::SpendRefused {
+                        offset,
+                        txid: display_hex(&txid),
+                        input: Some(input),
+                        why: SpendRefusal::NotJudged { input, cause },
+                    },
+                ))
+            }
+            // A verdict a later bsv-rs adds: nothing this crate can read of
+            // the payment, and never an acceptance.
+            other => {
+                return Err(std::io::Error::other(format!(
+                    "the BEEF reader's verdict is not one this crate reads: {other:?}"
+                )))
             }
         };
         let satoshis = match paid {
-            None => return PaymentVerdict::Unverifiable(UnverifiableReason::NoTransaction),
-            Some(Err(verdict)) => return verdict,
+            None => {
+                return Ok(PaymentVerdict::Unverifiable(
+                    UnverifiableReason::NoTransaction,
+                ))
+            }
+            Some(Err(verdict)) => return Ok(verdict),
             Some(Ok(satoshis)) => satoshis,
         };
         if unanchored || roots.is_empty() {
-            return PaymentVerdict::Unverifiable(UnverifiableReason::NoProof);
+            return Ok(PaymentVerdict::Unverifiable(UnverifiableReason::NoProof));
         }
         if let Some(refusal) = beyond_headers {
-            return PaymentVerdict::Unverifiable(UnverifiableReason::invalid(refusal));
+            return Ok(PaymentVerdict::Unverifiable(UnverifiableReason::invalid(
+                refusal,
+            )));
         }
         // Each distinct root once, lowest height first. Two BUMPs that claim
         // one height with two roots are two questions, and one is a mismatch.
@@ -733,10 +777,10 @@ impl<'p> Tap<'p> {
             match headers.merkle_root_at(height).await {
                 Ok(header_root) if header_root.eq_ignore_ascii_case(&root) => {}
                 Ok(_) => {
-                    return PaymentVerdict::RootMismatch {
+                    return Ok(PaymentVerdict::RootMismatch {
                         height,
                         merkle_root: root,
-                    }
+                    })
                 }
                 Err(HeaderLookupError(reason)) => {
                     first_failure
@@ -744,10 +788,10 @@ impl<'p> Tap<'p> {
                 }
             }
         }
-        match first_failure {
+        Ok(match first_failure {
             Some(reason) => PaymentVerdict::Unverifiable(reason),
             None => PaymentVerdict::Verified { satoshis },
-        }
+        })
     }
 
     /// The output check alone, at the source's end: the frame was whole and
@@ -765,12 +809,9 @@ impl<'p> Tap<'p> {
             (Some(Err(verdict)), _) => verdict,
             // The reader's own word for an Atomic subject the BEEF does not
             // carry, at the prefix's 32 bytes.
-            (None, Some(subject)) => {
-                PaymentVerdict::Unverifiable(UnverifiableReason::invalid(Refusal {
-                    offset: 4,
-                    reason: Reason::SubjectMissing { subject },
-                }))
-            }
+            (None, Some(subject)) => PaymentVerdict::Unverifiable(UnverifiableReason::invalid(
+                Refusal::new(4, Reason::SubjectMissing { subject }),
+            )),
             (None, None) => PaymentVerdict::Unverifiable(UnverifiableReason::NoTransaction),
         }
     }
@@ -824,7 +865,7 @@ fn raw_transaction_output(payment: &PaymentToVerify<'_>, raw: &[u8]) -> PaymentV
         Ok(transaction) => transaction,
         Err(e) => return malformed(e.to_string()),
     };
-    let output = match transaction.outputs.get(payment.output_index as usize) {
+    let output = match transaction.outputs().get(payment.output_index as usize) {
         None => None,
         Some(output) => match output.satoshis {
             Some(satoshis) => Some((satoshis, output.locking_script.to_binary())),
@@ -833,7 +874,7 @@ fn raw_transaction_output(payment: &PaymentToVerify<'_>, raw: &[u8]) -> PaymentV
     };
     let checked = check_output(
         payment,
-        transaction.outputs.len(),
+        transaction.outputs().len(),
         output
             .as_ref()
             .map(|(satoshis, script)| (*satoshis, &script[..])),
@@ -999,7 +1040,7 @@ mod tests {
     use bsv_rs::primitives::PrivateKey;
     use bsv_rs::script::{LockingScript, Script, SigningContext, UnlockingScript};
     use bsv_rs::transaction::{
-        Beef, MerklePath, MerklePathLeaf, TransactionInput, TransactionOutput,
+        Beef, MerklePath, MerklePathLeaf, TransactionInput, TransactionOutput, Txid,
     };
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -1034,6 +1075,9 @@ mod tests {
                 key_id: Some(format!("{} {}", PREFIX, SUFFIX)),
                 counterparty: Some(Counterparty::Other(wallet(SERVER_KEY).identity_key())),
                 for_self: Some(false),
+                privileged: None,
+                privileged_reason: None,
+                seek_permission: None,
             })
             .unwrap();
         p2pkh(&PublicKey::from_hex(&derived.public_key).unwrap().hash160())
@@ -1050,8 +1094,8 @@ mod tests {
         let mut parent = coinbase(&[(10_000, p2pkh(&[7u8; 20]))]);
         // Output-only fixtures need a regular funding body; an unproven
         // coinbase is invalid under SDK 0.5.0, even in structure-only mode.
-        parent.inputs[0].source_txid = Some("11".repeat(32));
-        parent.inputs[0].source_output_index = 0;
+        parent.inputs_mut()[0].source_txid = Some(Txid::from_hex(&"11".repeat(32)).unwrap());
+        parent.inputs_mut()[0].source_output_index = 0;
         let mut tx = Transaction::new();
         tx.add_input(TransactionInput::with_source_transaction(parent, 0))
             .unwrap();
@@ -1076,9 +1120,10 @@ mod tests {
     /// it or nothing does.
     fn coinbase(outputs: &[(u64, Vec<u8>)]) -> Transaction {
         let mut tx = Transaction::new();
-        let mut input = TransactionInput::new("00".repeat(32), 0xFFFF_FFFF);
+        let mut input =
+            TransactionInput::new(Txid::from_hex(&"00".repeat(32)).unwrap(), 0xFFFF_FFFF);
         input.unlocking_script = Some(bsv_rs::script::UnlockingScript::new());
-        tx.inputs.push(input);
+        tx.inputs_mut().push(input);
         paying(tx, outputs)
     }
 
@@ -1087,7 +1132,7 @@ mod tests {
     fn proven_beef(outputs: &[(u64, Vec<u8>)]) -> (Vec<u8>, String) {
         let mut tx = Transaction::new();
         tx.add_input(TransactionInput {
-            source_txid: Some("11".repeat(32)),
+            source_txid: Some(Txid::from_hex(&"11".repeat(32)).unwrap()),
             source_output_index: 0,
             ..Default::default()
         })
@@ -1100,15 +1145,12 @@ mod tests {
             .unwrap();
         }
         let txid = tx.id();
-        let bump = MerklePath::new(
-            HEIGHT,
-            vec![vec![MerklePathLeaf::new_txid(0, txid.clone())]],
-        )
-        .unwrap();
+        let bump =
+            MerklePath::new(HEIGHT, vec![vec![MerklePathLeaf::new_txid(0, tx.txid())]]).unwrap();
         let mut beef = Beef::new();
         beef.merge_bump(bump);
         beef.merge_transaction(tx);
-        (beef.to_binary(), txid)
+        (beef.to_binary().unwrap(), txid)
     }
 
     /// A header service answering from a table; records the heights asked.
@@ -1364,9 +1406,9 @@ mod tests {
     /// A transaction spending `parent:0` with an empty unlock.
     fn spending(parent: &Transaction, outputs: &[(u64, Vec<u8>)]) -> Transaction {
         let mut tx = Transaction::new();
-        let mut input = TransactionInput::new(parent.id(), 0);
+        let mut input = TransactionInput::new(parent.txid(), 0);
         input.unlocking_script = Some(bsv_rs::script::UnlockingScript::new());
-        tx.inputs.push(input);
+        tx.inputs_mut().push(input);
         paying(tx, outputs)
     }
 
@@ -1379,15 +1421,16 @@ mod tests {
             beef.merge_bump(
                 MerklePath::new(
                     HEIGHT,
-                    vec![vec![MerklePathLeaf::new_txid(0, root.clone())]],
+                    vec![vec![MerklePathLeaf::new_txid(0, txs[0].txid())]],
                 )
                 .unwrap(),
             )
         });
         for (i, tx) in txs.iter().enumerate() {
-            beef.merge_raw_tx(tx.to_binary(), bump.filter(|_| i == 0));
+            beef.merge_raw_tx(tx.to_binary(), bump.filter(|_| i == 0))
+                .unwrap();
         }
-        (beef.to_binary(), root)
+        (beef.to_binary().unwrap(), root)
     }
 
     const OP_TRUE: &[u8] = &[0x51];
@@ -1407,7 +1450,7 @@ mod tests {
             let mut beef = Beef::new();
             let mut lone = Transaction::new();
             lone.add_input(TransactionInput {
-                source_txid: Some("22".repeat(32)),
+                source_txid: Some(Txid::from_hex(&"22".repeat(32)).unwrap()),
                 source_output_index: 0,
                 ..Default::default()
             })
@@ -1418,7 +1461,7 @@ mod tests {
             ))
             .unwrap();
             beef.merge_transaction(lone);
-            beef.to_binary()
+            beef.to_binary().unwrap()
         };
         // The input's previous txid is at offset 4 + 1 + 1 + 1 + 4 + 1 = 12.
         assert_eq!(
@@ -1459,7 +1502,7 @@ mod tests {
                 LockingScript::from_binary(OP_TRUE).unwrap(),
             ))
             .unwrap();
-        assert!(parent.inputs.is_empty());
+        assert!(parent.inputs().is_empty());
         let subject = spending(&parent, &[(PRICE, OP_TRUE.to_vec())]);
         let (alone, _) = beef_of(&[&parent], false);
         let (under, _) = beef_of(&[&parent, &subject], false);
@@ -1495,8 +1538,8 @@ mod tests {
         // The control: a regular funding parent is past this rule, but
         // its non-null outpoint still names no element of the BEEF.
         let mut parent = coinbase(&[(PRICE, OP_TRUE.to_vec())]);
-        parent.inputs[0].source_txid = Some("11".repeat(32));
-        parent.inputs[0].source_output_index = 0;
+        parent.inputs_mut()[0].source_txid = Some(Txid::from_hex(&"11".repeat(32)).unwrap());
+        parent.inputs_mut()[0].source_output_index = 0;
         let subject = spending(&parent, &[(PRICE, OP_TRUE.to_vec())]);
         let (under, _) = beef_of(&[&parent, &subject], false);
         assert!(matches!(
@@ -1564,16 +1607,15 @@ mod tests {
         let mut subject = spending(parent, &[(PRICE, OP_TRUE.to_vec())]);
         // Before the first serialization: the digest and the bytes submitted
         // are of one transaction.
-        subject.version = version;
-        let lock = parent.outputs[0].locking_script.as_script();
+        subject.set_version(version);
+        let lock = parent.outputs()[0].locking_script.as_script();
         let sighash = digest(&subject.to_binary(), lock);
         let sig = TransactionSignature::new(key.sign(&sighash).unwrap(), scope);
         let mut unlock = Script::new();
         unlock
             .write_bin(&sig.to_checksig_format())
             .write_bin(&key.public_key().to_compressed());
-        subject.inputs[0].unlocking_script = Some(UnlockingScript::from_script(unlock));
-        subject.invalidate_caches();
+        subject.inputs_mut()[0].unlocking_script = Some(UnlockingScript::from_script(unlock));
         subject
     }
 
@@ -1632,7 +1674,7 @@ mod tests {
         }
         // Under FORKID alone the two digests are one; under CHRONICLE they part.
         let raw = signed_spend(&parent, &key, 1, FORKID, context(FORKID)).to_binary();
-        let lock = parent.outputs[0].locking_script.as_script();
+        let lock = parent.outputs()[0].locking_script.as_script();
         assert_eq!(context(FORKID)(&raw, lock), bip143(FORKID)(&raw, lock));
         assert_ne!(
             context(CHRONICLE)(&raw, lock),
@@ -1729,7 +1771,7 @@ mod tests {
     #[tokio::test]
     async fn a_beef_with_no_transaction_pays_nothing() {
         let headers = StubHeaders::answering(HEIGHT, Ok("00".repeat(32)));
-        let empty = Beef::new().to_binary();
+        let empty = Beef::new().to_binary().unwrap();
         assert_eq!(
             full(&empty, OP_TRUE, &headers).await,
             PaymentVerdict::Unverifiable(UnverifiableReason::NoTransaction)
