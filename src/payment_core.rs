@@ -71,7 +71,7 @@ use async_trait::async_trait;
 use bsv_rs::primitives::PublicKey;
 use bsv_rs::transaction::beef_stream::{display_hex, Hash32, Step, TxBody};
 use bsv_rs::transaction::{
-    verify_stream, verify_stream_async, AlwaysValidChainTracker, BeefDecoder, Element, Refusal,
+    AlwaysValidChainTracker, AsyncStreamVerifier, BeefDecoder, Element, Refusal, StreamVerifier,
     Transaction, Verdict, ATOMIC_BEEF, BEEF_V1, BEEF_V2,
 };
 use bsv_rs::wallet::{Counterparty, GetPublicKeyArgs, ProtoWallet, Protocol, SecurityLevel};
@@ -86,6 +86,13 @@ pub const BRC29_PROTOCOL_NAME: &str = "3241645161d8";
 
 /// The bytes read from a source at a time by the output-only check.
 const CHUNK: usize = 16 * 1024;
+
+/// The memory budget of each input's script run in the payment door, in
+/// bytes per stack: 32,000,000. A spend whose stacks, or one step's working
+/// memory, would pass it is declined before the allocation:
+/// `Unverifiable(SpendRefused)` with `SpendRefusal::Resource`, no verdict on
+/// the script.
+const SCRIPT_MEMORY_LIMIT: usize = 32_000_000;
 
 /// The most a door reads of a payment's bytes unless the host names another
 /// figure: 614,400 bytes (600 KiB). A larger payment is
@@ -413,9 +420,11 @@ pub fn brc29_locking_script(
 ///
 /// `transaction` is any [`Read`] positioned at the BEEF's leading byte: a
 /// slice (`&bytes[..]`), a file, a decoder over a transport. It is read once,
-/// through [`verify_stream`]; the verifier holds one element of the BEEF and
-/// the reader's index, and refuses nothing for its size or its counts. For a
-/// body that arrives in chunks use [`verify_payment_async`].
+/// through [`verify_stream`](bsv_rs::transaction::verify_stream)'s reader;
+/// the verifier holds one element of the BEEF and the reader's index, and
+/// refuses nothing for its size or its counts. Each input's script runs
+/// under a memory budget of 32,000,000 bytes per stack. For a body that
+/// arrives in chunks use [`verify_payment_async`].
 ///
 /// `header_service` is `None` when the deployment has none: the answer is
 /// [`PaymentVerdict::NoHeaderService`] before the source is read.
@@ -442,14 +451,17 @@ pub async fn verify_payment<R: Read>(
         source: transaction,
         tap: &mut tap,
     };
-    let verdict = verify_stream(source, RootsAskedAfter, None)?;
+    let mut reader = StreamVerifier::new(source, RootsAskedAfter, None);
+    reader.set_memory_limit(Some(SCRIPT_MEMORY_LIMIT));
+    let verdict = reader.run()?;
     tap.conclude(verdict, headers).await
 }
 
 /// [`verify_payment`] over a source that yields its chunks asynchronously
 /// ([`AsyncByteSource`], the trait bsv-rs 0.4.0 ships): a request body, an
 /// object store's body stream. The same order of checks and the same
-/// verdicts, through [`verify_stream_async`].
+/// verdicts, through
+/// [`verify_stream_async`](bsv_rs::transaction::verify_stream_async).
 ///
 /// It reads bytes of any size; the caller bounds what it hands over (the
 /// Axum gate does).
@@ -467,7 +479,10 @@ pub async fn verify_payment_async<S: AsyncByteSource>(
         tap: &mut tap,
     };
     let granted = AlwaysValidChainTracker::new(0);
-    let verdict = verify_stream_async(&mut source, &granted, None)
+    let mut reader = AsyncStreamVerifier::new(None);
+    reader.set_memory_limit(Some(SCRIPT_MEMORY_LIMIT));
+    let verdict = reader
+        .run(&mut source, &granted)
         .await
         .map_err(|e| match e {
             bsv_rs::transaction::beef_stream::AsyncVerifyError::Source(e) => e,
@@ -1766,6 +1781,53 @@ mod tests {
             verify_payment_output_only(&payment(0, OP_TRUE), &beef[..]).unwrap(),
             PaymentVerdict::WrongScript { .. }
         ));
+    }
+
+    /// A funding transaction paying `lock`, spending a txid no BEEF carries.
+    fn funding_paying(lock: Vec<u8>) -> Transaction {
+        let mut parent = coinbase(&[(PRICE, lock)]);
+        parent.inputs_mut()[0].source_txid = Some(Txid::from_hex(&"11".repeat(32)).unwrap());
+        parent.inputs_mut()[0].source_output_index = 0;
+        parent
+    }
+
+    /// The verdict of `subject` spending a proven `parent`, its root carried.
+    async fn spent_from_proven(parent: &Transaction, subject: &Transaction) -> PaymentVerdict {
+        let (beef, root) = beef_of(&[parent, subject], true);
+        full(&beef, OP_TRUE, &StubHeaders::answering(HEIGHT, Ok(root))).await
+    }
+
+    /// Each input's script runs under 32,000,000 bytes per stack: a spend
+    /// whose stacks would pass it (two elements of 2^24 bytes, then one of
+    /// 2^25) is declined as a resource, and one that stays under it (one
+    /// element of 2^24 bytes) runs.
+    #[tokio::test]
+    async fn a_spend_past_the_memory_budget_is_declined_as_a_resource() {
+        for (doublings, declined) in [(24, false), (25, true)] {
+            // OP_1 (OP_DUP OP_CAT)^doublings OP_DROP OP_1
+            let mut lock = vec![0x51];
+            for _ in 0..doublings {
+                lock.extend_from_slice(&[0x76, 0x7e]);
+            }
+            lock.extend_from_slice(&[0x75, 0x51]);
+            let parent = funding_paying(lock);
+            let subject = spending(&parent, &[(PRICE, OP_TRUE.to_vec())]);
+            let verdict = spent_from_proven(&parent, &subject).await;
+            if declined {
+                assert!(
+                    matches!(
+                        verdict,
+                        PaymentVerdict::Unverifiable(UnverifiableReason::SpendRefused {
+                            why: SpendRefusal::Resource(_),
+                            ..
+                        })
+                    ),
+                    "{doublings} doublings: {verdict:?}"
+                );
+            } else {
+                assert_eq!(verdict, PaymentVerdict::Verified { satoshis: PRICE });
+            }
+        }
     }
 
     #[tokio::test]
