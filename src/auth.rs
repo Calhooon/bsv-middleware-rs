@@ -93,6 +93,9 @@ pub fn sign_message(
         protocol_id: Protocol::new(SecurityLevel::App, "auth message signature"),
         key_id,
         counterparty: Some(Counterparty::Other(counterparty_key)),
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
     })?;
 
     message.signature = Some(result.signature);
@@ -139,6 +142,9 @@ pub fn verify_message_signature(
         key_id,
         counterparty: Some(Counterparty::Other(counterparty_key)),
         for_self: Some(true),
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
     })?;
 
     Ok(result.valid)

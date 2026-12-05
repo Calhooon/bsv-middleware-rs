@@ -176,6 +176,9 @@ async fn auth_handshake(State(state): State<Arc<AppState>>, body: Bytes) -> Resp
         protocol_id: Protocol::new(SecurityLevel::App, "auth message signature"),
         key_id,
         counterparty: Some(Counterparty::Other(msg.identity_key.clone())),
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
     }) {
         Ok(r) => resp.signature = Some(r.signature),
         Err(e) => {
