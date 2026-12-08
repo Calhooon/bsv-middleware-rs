@@ -67,6 +67,8 @@ pub struct ChainSource {
     at: usize,
     /// The bytes handed out.
     pub total: u64,
+    /// The last link is written before the one it spends.
+    last_two_swapped: bool,
 }
 
 impl ChainSource {
@@ -95,6 +97,17 @@ impl ChainSource {
             piece,
             at: 0,
             total: 0,
+            last_two_swapped: false,
+        }
+    }
+
+    /// The same chain with its last link written before the link it spends,
+    /// so the transaction written last is spent by the entry before it.
+    pub fn with_last_two_swapped(n: usize) -> Self {
+        assert!(n >= 3);
+        Self {
+            last_two_swapped: true,
+            ..Self::new(n)
         }
     }
 
@@ -108,6 +121,17 @@ impl ChainSource {
             // The funding transaction, format 1 with BUMP index 0.
             self.piece.extend_from_slice(&[1, 0]);
             funding()
+        } else if self.last_two_swapped && self.written == self.n - 2 {
+            // The last link first, then the link it spends.
+            let spent = spend(&self.prev, 1);
+            let last = spend(&sha256d(&spent), 1);
+            self.piece.push(0);
+            self.piece.extend_from_slice(&last);
+            self.piece.push(0);
+            self.piece.extend_from_slice(&spent);
+            self.prev = sha256d(&spent);
+            self.written += 2;
+            return true;
         } else {
             self.piece.push(0);
             let mut raw = spend(&self.prev, 1);

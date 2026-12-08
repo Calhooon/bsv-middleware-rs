@@ -23,6 +23,19 @@
 //! wrong key or too little is answered 402 with a fresh challenge, so the
 //! client can pay again.
 //!
+//! A payment BEEF with no Atomic prefix is judged by the transaction written
+//! last, which no unproven entry of the BEEF may spend. When one does, the
+//! door's own answer ([`UnverifiableReason::SubjectNotLast`]) is 400
+//! `ERR_SUBJECT_NOT_LAST` with `status`, `code`, `description` ("This door
+//! judges the transaction written last: write the payment last. The
+//! transaction written last is {last}; {spentBy}, written before it, spends
+//! it."), `last` and `spentBy` (display hex). When the reader cannot tell
+//! (the transaction written last is also written before it,
+//! [`UnverifiableReason::SubjectNotDetermined`]) the answer is 400
+//! `ERR_SUBJECT_NOT_DETERMINED` with `status`, `code`, `description`, `last`
+//! and `reason`. A BEEF with an Atomic prefix is judged by the transaction
+//! the prefix names.
+//!
 //! The gate does not internalize the payment: the handler receives
 //! [`VerifiedPayment`] (the transaction, the remittance and the amount read)
 //! and internalizes it with its wallet.
@@ -440,6 +453,44 @@ pub async fn require_payment(
         }
         PaymentVerdict::RootMismatch { .. } => {
             return error(StatusCode::BAD_REQUEST, "ERR_INVALID_PAYMENT", &description)
+        }
+        // The door's own answers for a BEEF with no Atomic prefix: the
+        // transaction written last is the payment.
+        PaymentVerdict::Unverifiable(
+            ref reason @ UnverifiableReason::SubjectNotLast {
+                ref last,
+                ref spent_by,
+            },
+        ) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({
+                    "status": "error",
+                    "code": "ERR_SUBJECT_NOT_LAST",
+                    "description": reason.to_string(),
+                    "last": last,
+                    "spentBy": spent_by,
+                })),
+            )
+                .into_response()
+        }
+        PaymentVerdict::Unverifiable(
+            ref why @ UnverifiableReason::SubjectNotDetermined {
+                ref last,
+                ref reason,
+            },
+        ) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({
+                    "status": "error",
+                    "code": "ERR_SUBJECT_NOT_DETERMINED",
+                    "description": why.to_string(),
+                    "last": last,
+                    "reason": reason,
+                })),
+            )
+                .into_response()
         }
         PaymentVerdict::Unverifiable(reason) if reason.is_server_side() => {
             return error(

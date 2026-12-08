@@ -80,8 +80,19 @@ default (`enableMultipart = false`), and answers a larger part 413 with
 judged is not malformed), and the default here is lower.
 Underpaid and wrong-script payments get a 402 with a fresh challenge, a
 server-side `Unverifiable` gets 503, `NoHeaderService` gets 500, and other
-refusals get 400. The gate does not internalize the payment: the handler
-receives `VerifiedPayment` and internalizes it with its wallet.
+refusals get 400. A payment BEEF with no Atomic prefix is judged by the
+transaction written last, which no unproven entry of the BEEF may spend:
+when one does, the door's own answer is 400 `ERR_SUBJECT_NOT_LAST`
+(`description`, `last`, `spentBy`; `UnverifiableReason::SubjectNotLast`):
+"This door judges the transaction written last: write the payment last. The
+transaction written last is {last}; {spentBy}, written before it, spends
+it."; when the reader cannot tell (the transaction written last is also
+written before it), 400 `ERR_SUBJECT_NOT_DETERMINED` (`description`, `last`,
+`reason`; `UnverifiableReason::SubjectNotDetermined`). The full check
+(`verify_payment`, `verify_payment_async`) asks the reader once the BEEF is
+read whole and keeps nothing of its own to learn it. The gate does not
+internalize the payment: the handler receives `VerifiedPayment` and
+internalizes it with its wallet.
 
 BRC-105 says each `derivationPrefix` can only be used once, so the gate
 records every prefix it issues in a `PaymentStorage` for the store's TTL

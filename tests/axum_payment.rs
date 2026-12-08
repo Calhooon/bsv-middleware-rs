@@ -1340,3 +1340,115 @@ async fn a_foreign_changed_or_other_length_prefix_is_400_in_either_shape() {
     }
     assert_eq!(app.served.load(Ordering::SeqCst), 0);
 }
+
+/// A raw version-1 transaction: `inputs` (previous txid in wire order,
+/// output index), each with an empty unlock, paying `outputs`.
+fn raw_spend(inputs: &[([u8; 32], u32)], outputs: &[(u64, &[u8])]) -> Vec<u8> {
+    let mut v = 1u32.to_le_bytes().to_vec();
+    v.extend(to_var_int(inputs.len() as u64));
+    for (prev, vout) in inputs {
+        v.extend_from_slice(prev);
+        v.extend_from_slice(&vout.to_le_bytes());
+        v.push(0);
+        v.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    }
+    v.extend(to_var_int(outputs.len() as u64));
+    for (satoshis, script) in outputs {
+        v.extend_from_slice(&satoshis.to_le_bytes());
+        v.extend(to_var_int(script.len() as u64));
+        v.extend_from_slice(script);
+    }
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v
+}
+
+fn display(wire: &[u8; 32]) -> String {
+    let mut id = *wire;
+    id.reverse();
+    hex::encode(id)
+}
+
+/// A V2 BEEF of `entries` (raw bytes, proven) in the order given, the one
+/// proven entry the one leaf of a BUMP at `HEIGHT`.
+fn written(entries: &[(&[u8], bool)]) -> Vec<u8> {
+    let proven = entries.iter().find(|(_, p)| *p).unwrap().0;
+    let mut beef = 0xEFBE_0002u32.to_le_bytes().to_vec();
+    beef.push(1);
+    beef.extend(to_var_int(u64::from(HEIGHT)));
+    beef.extend_from_slice(&[1, 1, 0, 2]);
+    beef.extend_from_slice(&sha256d(proven));
+    beef.extend(to_var_int(entries.len() as u64));
+    for (raw, proven) in entries {
+        beef.extend_from_slice(if *proven { &[1, 0][..] } else { &[0][..] });
+        beef.extend_from_slice(raw);
+    }
+    beef
+}
+
+#[tokio::test]
+async fn with_no_prefix_a_last_transaction_another_entry_spends_is_400_err_subject_not_last() {
+    // The parent pays the price to the server's key at 0 and OP_TRUE at 1,
+    // proven at `HEIGHT`; the child spends its output 1 and is written
+    // first. The door judges the transaction written last, which the child
+    // spends: its own answer, never served.
+    let prefix = prefix();
+    let pays = payer_script(SENDER_KEY, &prefix);
+    let parent = raw_spend(&[([0xAA; 32], 0)], &[(PRICE, &pays), (PRICE, &[0x51])]);
+    let parent_id = sha256d(&parent);
+    let child = raw_spend(&[(parent_id, 1)], &[(PRICE, &[0x52])]);
+    let beef = written(&[(&child, false), (&parent, true)]);
+    let (last, spent_by) = (display(&parent_id), display(&sha256d(&child)));
+    let app = app(headers_answering_root(&last));
+    let (status, _, body) = send(
+        &app,
+        Some(&identity(SENDER_KEY)),
+        Some(payment_header(&prefix, &beef)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        json!({
+            "status": "error",
+            "code": "ERR_SUBJECT_NOT_LAST",
+            "description": format!("This door judges the transaction written last: write the payment last. The transaction written last is {last}; {spent_by}, written before it, spends it."),
+            "last": last,
+            "spentBy": spent_by,
+        })
+    );
+    assert_eq!(app.served.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn with_no_prefix_a_last_transaction_also_written_before_it_is_400_err_subject_not_determined(
+) {
+    // The payment pays the server and is written in full twice after its
+    // proven parent: the reader cannot tell whether another entry spends
+    // the transaction written last, and the door never serves it.
+    let prefix = prefix();
+    let pays = payer_script(SENDER_KEY, &prefix);
+    let parent = raw_spend(&[([0xAA; 32], 0)], &[(PRICE, &[0x51])]);
+    let parent_id = sha256d(&parent);
+    let payment = raw_spend(&[(parent_id, 0)], &[(PRICE, &pays)]);
+    let beef = written(&[(&parent, true), (&payment, false), (&payment, false)]);
+    let last = display(&sha256d(&payment));
+    let app = app(headers_answering_root(&display(&parent_id)));
+    let (status, _, body) = send(
+        &app,
+        Some(&identity(SENDER_KEY)),
+        Some(payment_header(&prefix, &beef)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        json!({
+            "status": "error",
+            "code": "ERR_SUBJECT_NOT_DETERMINED",
+            "description": format!("This door judges the transaction written last and cannot tell whether another entry of this BEEF spends it: {last}, written last, is also written before it. Write each transaction once with the payment last, or name the payment with an Atomic prefix."),
+            "last": last,
+            "reason": "RepeatedLastEntry",
+        })
+    );
+    assert_eq!(app.served.load(Ordering::SeqCst), 0);
+}
