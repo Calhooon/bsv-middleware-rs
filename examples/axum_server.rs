@@ -6,6 +6,18 @@
 //! cargo run --example axum_server
 //! ```
 //!
+//! `PORT` names the port (3000 when unset). `EXAMPLE_HEADER_ROOTS` names the
+//! merkle roots the example's header service answers, as
+//! `height:root_hex,height:root_hex`: a fixed list for a local check
+//! (`tools/reference-client/`), not a header service for real payments.
+//! Unset, the example has no header service and refuses every payment as a
+//! server fault.
+//!
+//! The auth layer signs every answer of the routes behind it, the payment
+//! gate's included (its 402 challenge and its refusals), as the reference's
+//! auth middleware does: a BRC-104 client reads an answer only when it is
+//! signed.
+//!
 //! ## Endpoints
 //!
 //! | Method | Path                | Auth | Payment | Description            |
@@ -29,13 +41,13 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use bsv_middleware_rs::axum_layer::{require_payment, PaymentGate, VerifiedPayment};
-use bsv_middleware_rs::payment::{create_derivation_prefix, payment_headers};
+use bsv_middleware_rs::payment::create_derivation_prefix;
 use bsv_middleware_rs::transport::{
     auth_headers, build_request_payload, filter_signable_headers, HttpResponseData,
 };
 use bsv_middleware_rs::{
-    sign_message, verify_message_signature, AuthContext, HeaderService, SessionStorage,
-    StoredSession,
+    sign_message, verify_message_signature, AuthContext, HeaderLookupError, HeaderService,
+    SessionStorage, StoredSession,
 };
 use bsv_rs::auth::{AuthMessage, MessageType, AUTH_VERSION};
 use bsv_rs::primitives::PrivateKey;
@@ -346,8 +358,34 @@ async fn require_auth(
     // The payment gate derives the BRC-29 key for this identity.
     req.extensions_mut()
         .insert(AuthContext::authenticated(auth.identity_key.clone()));
-    req.extensions_mut().insert(auth);
-    next.run(req).await
+    req.extensions_mut().insert(auth.clone());
+    // Every answer behind this layer is signed: the handler's, and the
+    // payment gate's 402 and refusals.
+    let response = next.run(req).await;
+    let (parts, body) = response.into_parts();
+    let body = match axum::body::to_bytes(body, 10_000_000).await {
+        Ok(b) => b,
+        Err(_) => {
+            return err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ERR_BODY",
+                "Response too large",
+            )
+        }
+    };
+    let headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string())))
+        .collect();
+    signed_response(
+        &state.wallet,
+        &auth.session,
+        &auth.request_id,
+        parts.status,
+        body.to_vec(),
+        headers,
+    )
 }
 
 /// Helper macro — returns 401 if a header is missing.
@@ -363,18 +401,18 @@ use require_hdr;
 
 // ─── Signed Response Helper ────────────────────────────────────────────
 //
-// Signs a JSON response body using BRC-104 and attaches all auth headers.
+// Signs a response body using BRC-104 and attaches all auth headers. The
+// response's own headers are kept; its x-bsv-* (not x-bsv-auth*) and
+// authorization headers are signed.
 
 fn signed_response(
     wallet: &ProtoWallet,
     session: &StoredSession,
     request_id: &[u8; 32],
     status: StatusCode,
-    data: serde_json::Value,
+    body_bytes: Vec<u8>,
     extra_headers: Vec<(String, String)>,
 ) -> Response {
-    let body_bytes = serde_json::to_vec(&data).unwrap();
-
     // Build response payload for signing
     let resp_data = HttpResponseData {
         request_id: *request_id,
@@ -404,7 +442,14 @@ fn signed_response(
 
     // Attach BRC-104 auth headers
     let mut headers = HeaderMap::new();
-    headers.insert("content-type", "application/json".parse().unwrap());
+    for (k, v) in &extra_headers {
+        if let (Ok(name), Ok(val)) = (
+            k.parse::<axum::http::HeaderName>(),
+            v.parse::<axum::http::HeaderValue>(),
+        ) {
+            headers.insert(name, val);
+        }
+    }
     headers.insert(auth_headers::VERSION, AUTH_VERSION.parse().unwrap());
     headers.insert(
         auth_headers::IDENTITY_KEY,
@@ -424,61 +469,56 @@ fn signed_response(
         B64.encode(request_id).parse().unwrap(),
     );
 
-    for (k, v) in &extra_headers {
-        if let (Ok(name), Ok(val)) = (
-            k.parse::<axum::http::HeaderName>(),
-            v.parse::<axum::http::HeaderValue>(),
-        ) {
-            headers.insert(name, val);
-        }
-    }
-
     (status, headers, body_bytes).into_response()
 }
 
 // ─── Route Handlers ─────────────────────────────────────────────────────
 
-/// GET /api/hello — free, authenticated endpoint.
-async fn hello(
-    State(state): State<Arc<AppState>>,
-    Extension(auth): Extension<Authenticated>,
-) -> Response {
+/// GET /api/hello — free, authenticated endpoint (signed by the auth layer).
+async fn hello(Extension(auth): Extension<Authenticated>) -> Response {
     let short_key = &auth.identity_key[..12];
-    signed_response(
-        &state.wallet,
-        &auth.session,
-        &auth.request_id,
-        StatusCode::OK,
-        json!({ "message": format!("Hello, {}...!", short_key) }),
-        vec![],
-    )
+    Json(json!({ "message": format!("Hello, {}...!", short_key) })).into_response()
 }
 
 /// POST /api/generate — paid endpoint, 100 satoshis per request.
 ///
 /// `require_payment` runs first: it answers 402 with a challenge, refuses a
 /// payment that does not pay this server at least the price, and hands over
-/// the verified payment. Internalize `payment.transaction` with your wallet
+/// the verified payment, which carries `x-bsv-payment-satoshis-paid` on the
+/// answer. Internalize `payment.transaction` (Atomic BEEF) with your wallet
 /// (protocol "wallet payment", the prefix, suffix and sender below) before
-/// relying on the funds.
-async fn generate(
-    State(state): State<Arc<AppState>>,
-    Extension(auth): Extension<Authenticated>,
-    payment: VerifiedPayment,
-) -> Response {
-    signed_response(
-        &state.wallet,
-        &auth.session,
-        &auth.request_id,
-        StatusCode::OK,
-        json!({
-            "result": "Here is your generated content!",
-            "satoshis_paid": payment.satoshis_paid,
-        }),
-        vec![(
-            payment_headers::SATOSHIS_PAID.to_string(),
-            payment.satoshis_paid.to_string(),
-        )],
+/// relying on the funds; answer a wallet that does not newly accept it 409
+/// `ERR_PAYMENT_REPLAYED`, and one that refuses it 400 `ERR_PAYMENT_FAILED`.
+async fn generate(payment: VerifiedPayment) -> Response {
+    Json(json!({
+        "result": "Here is your generated content!",
+        "satoshis_paid": payment.satoshis_paid,
+    }))
+    .into_response()
+}
+
+/// A header service answering a fixed list of roots
+/// (`EXAMPLE_HEADER_ROOTS`): for a local check, not for real payments.
+struct FixedRoots(HashMap<u32, String>);
+
+#[async_trait]
+impl HeaderService for FixedRoots {
+    async fn merkle_root_at(&self, height: u32) -> Result<String, HeaderLookupError> {
+        self.0
+            .get(&height)
+            .cloned()
+            .ok_or_else(|| HeaderLookupError(format!("no root at {height}")))
+    }
+}
+
+fn fixed_roots(list: &str) -> FixedRoots {
+    FixedRoots(
+        list.split(',')
+            .filter_map(|pair| {
+                let (height, root) = pair.trim().split_once(':')?;
+                Some((height.parse().ok()?, root.to_string()))
+            })
+            .collect(),
     )
 }
 
@@ -511,7 +551,9 @@ async fn main() {
     // Your header service (a ChainTracks you run, a cached header store):
     // implement `HeaderService` for it. With none, every payment is refused
     // as a server fault (500 ERR_SERVER_MISCONFIGURED), never served unchecked.
-    let header_service: Option<Arc<dyn HeaderService>> = None;
+    let header_service: Option<Arc<dyn HeaderService>> = std::env::var("EXAMPLE_HEADER_ROOTS")
+        .ok()
+        .map(|list| Arc::new(fixed_roots(&list)) as Arc<dyn HeaderService>);
     let payment_gate = Arc::new(PaymentGate::new(wallet.clone(), 100, header_service));
 
     let state = Arc::new(AppState {
@@ -536,7 +578,10 @@ async fn main() {
         .merge(api)
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
-    println!("Listening on http://localhost:3000");
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+        .await
+        .unwrap();
+    println!("Listening on http://localhost:{port}");
     axum::serve(listener, app).await.unwrap();
 }
