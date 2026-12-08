@@ -662,6 +662,13 @@ pub async fn verify_payment_async<S: AsyncByteSource>(
 /// with a BEEF version word is read to its end as one raw transaction.
 /// Nothing is refused for its size or its counts.
 ///
+/// For a BEEF with no Atomic prefix this check judges the transaction
+/// written last and holds no rule about the other entries: it does not ask
+/// whether another entry of the BEEF spends that transaction. A host that
+/// wants that rule calls the full check ([`verify_payment`],
+/// [`verify_payment_async`]), or takes the payment as Atomic BEEF, as the
+/// Axum gate does.
+///
 /// `Err` is the source's failure and says nothing about the payment.
 ///
 /// It reads bytes of any size; the caller bounds what it hands over (the

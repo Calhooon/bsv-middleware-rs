@@ -25,22 +25,29 @@
 //! ([`UnverifiableReason::is_decline`]) is 422 `ERR_PAYMENT_NOT_JUDGED`, no
 //! verdict on the payment.
 //!
-//! A payment BEEF with no Atomic prefix is judged by the transaction written
-//! last, which no unproven entry of the BEEF may spend. When one does, the
-//! door's own answer ([`UnverifiableReason::SubjectNotLast`]) is 400
-//! `ERR_SUBJECT_NOT_LAST` with `status`, `code`, `description` ("This door
-//! judges the transaction written last: write the payment last. The
-//! transaction written last is {last}; {spentBy}, written before it, spends
-//! it."), `last` and `spentBy` (display hex). When the reader cannot tell
-//! (the transaction written last is also written before it,
-//! [`UnverifiableReason::SubjectNotDetermined`]) the answer is 400
-//! `ERR_SUBJECT_NOT_DETERMINED` with `status`, `code`, `description`, `last`
-//! and `reason`. A BEEF with an Atomic prefix is judged by the transaction
-//! the prefix names.
+//! # Atomic BEEF only
+//!
+//! The gate takes a payment only as Atomic BEEF (BRC-95): the prefix
+//! `01010101` and the payment's txid, then the BEEF of the payment and its
+//! ancestry, the form a BRC-100 wallet's `createAction` returns and the form
+//! the reference reads (`parseAtomicPayment`, `[SRC] ts-stack@57c5f13
+//! packages/middleware/payment-express-middleware/src/index.ts:105-126`).
+//! A transaction with no Atomic prefix (a plain BEEF, a raw transaction) is
+//! answered as the reference answers it, 400 `ERR_INVALID_PAYMENT`
+//! (`index.ts:479-487`), with a description that says what to send; the
+//! answer comes before the prefix is spent from the gate's store and before
+//! the handler runs, so the payer may send the same payment again as Atomic
+//! BEEF under the same prefix. The payment is the transaction the prefix
+//! names.
 //!
 //! The gate does not internalize the payment: the handler receives
 //! [`VerifiedPayment`] (the transaction, the remittance and the amount read)
-//! and internalizes it with its wallet.
+//! and internalizes it with its wallet. Before it is judged, the payment is
+//! re-formed as the reference re-forms it for its wallet (`index.ts:114-118`):
+//! the declared payment with its own dependency closure alone, as Atomic
+//! BEEF; an entry of the BEEF sent that the payment does not depend on is
+//! neither judged nor passed on. The handler receives those bytes. A BEEF
+//! that does not parse whole is judged as sent, and refused.
 //!
 //! # One payment per derivation prefix
 //!
@@ -135,6 +142,7 @@ use axum::response::{IntoResponse, Response};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use bsv_rs::primitives::PublicKey;
+use bsv_rs::transaction::{Beef, ATOMIC_BEEF};
 use bsv_rs::wallet::ProtoWallet;
 use serde::Deserialize;
 use serde_json::json;
@@ -312,8 +320,9 @@ impl PaymentStorage for MemoryPaymentStorage {
 pub struct VerifiedPayment {
     /// Satoshis read from the paying output (at least the price).
     pub satoshis_paid: u64,
-    /// The transaction as sent (BEEF bytes, from the header or the body), to
-    /// internalize.
+    /// The payment as Atomic BEEF, to internalize: the transaction the
+    /// Atomic prefix sent names, with its own dependency closure alone (the
+    /// reference's re-forming, `index.ts:114-117`).
     pub transaction: Vec<u8>,
     /// The output that pays ([`PAYMENT_OUTPUT_INDEX`]).
     pub output_index: u32,
@@ -416,6 +425,10 @@ pub async fn require_payment(
                     "The payment transaction is not base64.",
                 );
             };
+            if !is_atomic(&transaction) {
+                return not_atomic();
+            }
+            let transaction = atomic_closure(&transaction).unwrap_or(transaction);
             let read = verify_payment(&to_verify, &transaction[..], Some(headers)).await;
             (read, transaction)
         }
@@ -434,6 +447,10 @@ pub async fn require_payment(
                 Err(_) => return unreadable_body(),
             };
             request = Request::from_parts(parts, Body::empty());
+            if !is_atomic(&transaction) {
+                return not_atomic();
+            }
+            let transaction = atomic_closure(&transaction).unwrap_or(transaction);
             let read = verify_payment(&to_verify, &transaction[..], Some(headers)).await;
             (read, transaction)
         }
@@ -599,6 +616,33 @@ async fn challenge(gate: &PaymentGate, code: &str, description: &str) -> Respons
         HeaderValue::from_static(PAYMENT_TRANSPORTS),
     );
     response
+}
+
+/// What the gate answers a payment with no Atomic prefix.
+const NOT_ATOMIC_DESCRIPTION: &str = "The payment transaction is not Atomic BEEF. Send the payment as Atomic BEEF (BRC-95): the prefix 01010101 and the payment's txid, then the BEEF of the payment and its ancestry, as a BRC-100 wallet's createAction returns it.";
+
+/// The bytes lead with an Atomic prefix: `01010101` and a txid.
+fn is_atomic(bytes: &[u8]) -> bool {
+    bytes.len() >= 36 && bytes[..4] == ATOMIC_BEEF.to_le_bytes()
+}
+
+/// 400 `ERR_INVALID_PAYMENT`, the reference's answer to a transaction that
+/// is not Atomic BEEF (`index.ts:479-487`), saying what to send.
+fn not_atomic() -> Response {
+    error(
+        StatusCode::BAD_REQUEST,
+        "ERR_INVALID_PAYMENT",
+        NOT_ATOMIC_DESCRIPTION,
+    )
+}
+
+/// The Atomic BEEF's subject with its own dependency closure alone, as the
+/// reference re-forms a payment (`Beef.toBinaryAtomic`, `index.ts:117`);
+/// `None` for bytes that do not parse whole or name no subject they hold.
+fn atomic_closure(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut beef = Beef::from_binary(bytes).ok()?;
+    let subject = beef.atomic_txid?;
+    beef.to_binary_atomic(subject).ok()
 }
 
 /// The bytes `encoded` decodes to as base64, counted from its length and

@@ -26,6 +26,7 @@ use bsv_rs::primitives::{sha256d, to_var_int, PrivateKey, PublicKey};
 use bsv_rs::script::LockingScript;
 use bsv_rs::transaction::{
     Beef, MerklePath, MerklePathLeaf, Transaction, TransactionInput, TransactionOutput, Txid,
+    ATOMIC_BEEF,
 };
 use bsv_rs::wallet::{
     Counterparty, CreateHmacArgs, GetPublicKeyArgs, ProtoWallet, Protocol, SecurityLevel,
@@ -76,8 +77,8 @@ fn payer_script(payer: &str, prefix: &str) -> Vec<u8> {
     p2pkh(&PublicKey::from_hex(&derived.public_key).unwrap().hash160())
 }
 
-/// A BEEF of one payment proven by a one-leaf BUMP at `HEIGHT`; the root is
-/// the txid.
+/// An Atomic BEEF of one payment proven by a one-leaf BUMP at `HEIGHT`; the
+/// root is the txid.
 fn proven_beef(satoshis: u64, script: &[u8]) -> (Vec<u8>, String) {
     proven_beef_at(HEIGHT, satoshis, script)
 }
@@ -98,11 +99,26 @@ fn proven_beef_at(height: u32, satoshis: u64, script: &[u8]) -> (Vec<u8>, String
     ))
     .unwrap();
     let txid = tx.id();
+    let subject = tx.txid();
     let bump = MerklePath::new(height, vec![vec![MerklePathLeaf::new_txid(0, tx.txid())]]).unwrap();
     let mut beef = Beef::new();
     beef.merge_bump(bump);
     beef.merge_transaction(tx);
-    (beef.to_binary().unwrap(), txid)
+    (beef.to_binary_atomic(subject).unwrap(), txid)
+}
+
+/// `beef` as Atomic BEEF naming `subject` (its txid in wire order).
+fn atomic(subject: &[u8; 32], beef: &[u8]) -> Vec<u8> {
+    let mut v = ATOMIC_BEEF.to_le_bytes().to_vec();
+    v.extend_from_slice(subject);
+    v.extend_from_slice(beef);
+    v
+}
+
+/// A plain BEEF whose last `last_len` bytes are its last transaction, as
+/// Atomic BEEF naming that transaction.
+fn atomic_last(beef: &[u8], last_len: usize) -> Vec<u8> {
+    atomic(&sha256d(&beef[beef.len() - last_len..]), beef)
 }
 
 /// Answers one root at `HEIGHT`, or fails every lookup.
@@ -158,6 +174,7 @@ fn app_reading(headers: Option<Arc<dyn HeaderService>>, limit: Option<usize>) ->
                     "prefix": payment.derivation_prefix,
                     "suffix": payment.derivation_suffix,
                     "tx_len": payment.transaction.len(),
+                    "tx": B64.encode(&payment.transaction),
                 }))
             }),
         )
@@ -569,8 +586,15 @@ fn raw_tx(source: &[u8; 32], satoshis: u64, script: &[u8], padding: usize) -> Ve
 /// A funding transaction proven by a one-leaf BUMP at `HEIGHT`, `links`
 /// unproven `OP_TRUE` transactions each spending the one before, and the
 /// payment spending the last: `satoshis` to `script`, with `padding` bytes.
-/// Returns the BEEF V2 and its one root.
+/// Returns the Atomic BEEF naming the payment and its one root.
 fn chain_beef(links: usize, satoshis: u64, script: &[u8], padding: usize) -> (Vec<u8>, String) {
+    let (plain, root) = chain_plain(links, satoshis, script, padding);
+    let last = raw_tx(&[0; 32], satoshis, script, padding).len();
+    (atomic_last(&plain, last), root)
+}
+
+/// [`chain_beef`] as a plain BEEF V2, with no Atomic prefix.
+fn chain_plain(links: usize, satoshis: u64, script: &[u8], padding: usize) -> (Vec<u8>, String) {
     let funding = raw_tx(&[0xAA; 32], 10 * PRICE, &[0x51], 0);
     let mut prev = sha256d(&funding);
     let mut root = prev;
@@ -701,10 +725,10 @@ async fn an_underpaying_body_is_answered_402_with_a_fresh_challenge() {
 async fn an_invalid_body_is_400_naming_the_offset_and_the_kind() {
     let prefix = prefix();
     let (mut beef, root) = chain_beef(298, PRICE, &payer_script(SENDER_KEY, &prefix), 0);
-    // The version word, the BUMP count, the height as a five-byte varint: the
-    // tree-height byte is at offset 10.
-    assert_eq!(beef[10], 1);
-    beef[10] = 65;
+    // The Atomic prefix (36 bytes), the version word, the BUMP count, the
+    // height as a five-byte varint: the tree-height byte is at offset 46.
+    assert_eq!(beef[46], 1);
+    beef[46] = 65;
     let app = app(headers_answering_root(&root));
     let (status, _, body) = send_with_body(
         &app,
@@ -716,9 +740,9 @@ async fn an_invalid_body_is_400_naming_the_offset_and_the_kind() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["code"], "ERR_INVALID_PAYMENT");
     let description = body["description"].as_str().unwrap();
-    assert!(description.contains("offset 10"), "{description}");
+    assert!(description.contains("offset 46"), "{description}");
     assert!(description.contains("TreeHeightOver64"), "{description}");
-    // An empty body is no BEEF either: the version word ran out at offset 0.
+    // An empty body carries no Atomic prefix.
     let (status, _, body) = send_with_body(
         &app,
         Some(&identity(SENDER_KEY)),
@@ -727,8 +751,9 @@ async fn an_invalid_body_is_400_naming_the_offset_and_the_kind() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "ERR_INVALID_PAYMENT");
     assert!(
-        body["description"].as_str().unwrap().contains("offset 0"),
+        body["description"].as_str().unwrap().contains(NOT_ATOMIC),
         "{body}"
     );
     assert_eq!(app.served.load(Ordering::SeqCst), 0);
@@ -736,7 +761,7 @@ async fn an_invalid_body_is_400_naming_the_offset_and_the_kind() {
 
 #[tokio::test]
 async fn the_body_is_read_to_its_end_within_the_figure_before_it_is_judged() {
-    // A bad version word in the first piece; the third is read before the
+    // No Atomic prefix in the first piece; the third is read before the
     // payment is judged.
     let polled_past = Arc::new(AtomicBool::new(false));
     let flag = polled_past.clone();
@@ -756,8 +781,8 @@ async fn the_body_is_read_to_its_end_within_the_figure_before_it_is_judged() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let description = body["description"].as_str().unwrap();
-    assert!(description.contains("offset 0"), "{description}");
-    assert!(description.contains("BadVersion"), "{description}");
+    assert_eq!(body["code"], "ERR_INVALID_PAYMENT");
+    assert!(description.contains(NOT_ATOMIC), "{description}");
     assert!(
         polled_past.load(Ordering::SeqCst),
         "judged before the body was read"
@@ -1113,6 +1138,7 @@ async fn all_22_vector_cases_reach_the_axum_door() {
                     .unwrap(),
             );
         }
+        let subject = tx.txid();
         beef.merge_transaction(tx);
         let lookup = &case["header_service"]["lookup"];
         let word = case["expected"]["word"].as_str().unwrap();
@@ -1147,7 +1173,7 @@ async fn all_22_vector_cases_reach_the_axum_door() {
             )
             .layer(axum::middleware::from_fn_with_state(gate, require_payment));
         let app = App { router, served };
-        let payment = json!({"derivationPrefix": prefix, "derivationSuffix": suffix, "transaction": B64.encode(beef.to_binary().unwrap())}).to_string();
+        let payment = json!({"derivationPrefix": prefix, "derivationSuffix": suffix, "transaction": B64.encode(beef.to_binary_atomic(subject).unwrap())}).to_string();
         let (status, _, body) = send(&app, Some(sender), Some(payment)).await;
         let expected = match word {
             "Verified" => StatusCode::OK,
@@ -1200,12 +1226,13 @@ impl HeaderService for TipFails {
 async fn a_time_lock_is_503_when_the_tip_cannot_be_read_and_422_when_none_is_named() {
     let prefix = prefix();
     let script = payer_script(SENDER_KEY, &prefix);
-    let (mut beef, root) = chain_beef(1, PRICE, &script, 0);
+    let (mut beef, root) = chain_plain(1, PRICE, &script, 0);
     let subject_len = raw_tx(&[0; 32], PRICE, &script, 0).len();
     let subject_at = beef.len() - subject_len;
     beef[subject_at + 42..subject_at + 46].copy_from_slice(&0u32.to_le_bytes());
     let end = beef.len();
     beef[end - 4..].copy_from_slice(&1u32.to_le_bytes());
+    let beef = atomic_last(&beef, subject_len);
     let cases: [(Arc<dyn HeaderService>, StatusCode, &str); 2] = [
         (
             Arc::new(TipFails(root.clone())),
@@ -1422,72 +1449,108 @@ fn written(entries: &[(&[u8], bool)]) -> Vec<u8> {
     beef
 }
 
+/// The words of the gate's answer to a payment with no Atomic prefix.
+const NOT_ATOMIC: &str = "Send the payment as Atomic BEEF (BRC-95)";
+
+/// Asserts the gate's answer to a payment with no Atomic prefix: the
+/// reference's 400 `ERR_INVALID_PAYMENT`, saying what to send.
+fn assert_not_atomic(status: StatusCode, body: &Value) {
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["status"], "error");
+    assert_eq!(body["code"], "ERR_INVALID_PAYMENT");
+    let description = body["description"].as_str().unwrap();
+    assert!(description.contains(NOT_ATOMIC), "{description}");
+}
+
 #[tokio::test]
-async fn with_no_prefix_a_last_transaction_another_entry_spends_is_400_err_subject_not_last() {
-    // The parent pays the price to the server's key at 0 and OP_TRUE at 1,
-    // proven at `HEIGHT`; the child spends its output 1 and is written
-    // first. The door judges the transaction written last, which the child
-    // spends: its own answer, never served.
+async fn a_payment_with_no_atomic_prefix_is_400_before_its_prefix_is_spent() {
+    // The payment written last after its proven parent, as a plain BEEF:
+    // refused in both transports, never served, and the prefix kept, so
+    // the same payment as Atomic BEEF is then served.
+    let prefix = prefix();
+    let script = payer_script(SENDER_KEY, &prefix);
+    let (plain, root) = chain_plain(3, PRICE, &script, 0);
+    let app = app(headers_answering_root(&root));
+    let sender = identity(SENDER_KEY);
+    let (status, _, body) = send(&app, Some(&sender), Some(payment_header(&prefix, &plain))).await;
+    assert_not_atomic(status, &body);
+    let (status, _, body) = send_with_body(
+        &app,
+        Some(&sender),
+        Some(body_payment_header(&prefix)),
+        in_pieces(&plain, 7),
+    )
+    .await;
+    assert_not_atomic(status, &body);
+    // A raw transaction is no Atomic BEEF either.
+    let raw = raw_tx(&[0xAA; 32], PRICE, &script, 0);
+    let (status, _, body) = send(&app, Some(&sender), Some(payment_header(&prefix, &raw))).await;
+    assert_not_atomic(status, &body);
+    assert_eq!(app.served.load(Ordering::SeqCst), 0);
+    let (atomic, _) = chain_beef(3, PRICE, &script, 0);
+    let (status, _, body) = send(&app, Some(&sender), Some(payment_header(&prefix, &atomic))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(app.served.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_plain_beef_whose_last_transaction_is_spent_or_repeated_is_400_not_atomic() {
+    // Two plain BEEFs the verifier answers by their transaction written
+    // last: at the gate each is first a payment with no Atomic prefix.
     let prefix = prefix();
     let pays = payer_script(SENDER_KEY, &prefix);
     let parent = raw_spend(&[([0xAA; 32], 0)], &[(PRICE, &pays), (PRICE, &[0x51])]);
     let parent_id = sha256d(&parent);
     let child = raw_spend(&[(parent_id, 1)], &[(PRICE, &[0x52])]);
-    let beef = written(&[(&child, false), (&parent, true)]);
-    let (last, spent_by) = (display(&parent_id), display(&sha256d(&child)));
-    let app = app(headers_answering_root(&last));
-    let (status, _, body) = send(
-        &app,
-        Some(&identity(SENDER_KEY)),
-        Some(payment_header(&prefix, &beef)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        body,
-        json!({
-            "status": "error",
-            "code": "ERR_SUBJECT_NOT_LAST",
-            "description": format!("This door judges the transaction written last: write the payment last. The transaction written last is {last}; {spent_by}, written before it, spends it."),
-            "last": last,
-            "spentBy": spent_by,
-        })
-    );
-    assert_eq!(app.served.load(Ordering::SeqCst), 0);
+    let spent_last = written(&[(&child, false), (&parent, true)]);
+    let funding = raw_spend(&[([0xAA; 32], 0)], &[(PRICE, &[0x51])]);
+    let funding_id = sha256d(&funding);
+    let payment = raw_spend(&[(funding_id, 0)], &[(PRICE, &pays)]);
+    let repeated = written(&[(&funding, true), (&payment, false), (&payment, false)]);
+    for (beef, root) in [(spent_last, parent_id), (repeated, funding_id)] {
+        let app = app(headers_answering_root(&display(&root)));
+        let (status, _, body) = send(
+            &app,
+            Some(&identity(SENDER_KEY)),
+            Some(payment_header(&prefix, &beef)),
+        )
+        .await;
+        assert_not_atomic(status, &body);
+        assert_eq!(app.served.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test]
-async fn with_no_prefix_a_last_transaction_also_written_before_it_is_400_err_subject_not_determined(
-) {
-    // The payment pays the server and is written in full twice after its
-    // proven parent: the reader cannot tell whether another entry spends
-    // the transaction written last, and the door never serves it.
+async fn the_handler_receives_the_declared_payment_and_its_dependency_closure_alone() {
+    // An Atomic BEEF naming the payment that also carries an entry the
+    // payment does not depend on (a sibling spending the parent's other
+    // output): the handler receives the payment's closure alone, as the
+    // reference re-forms it.
     let prefix = prefix();
     let pays = payer_script(SENDER_KEY, &prefix);
-    let parent = raw_spend(&[([0xAA; 32], 0)], &[(PRICE, &[0x51])]);
+    let parent = raw_spend(&[([0xAA; 32], 0)], &[(PRICE, &[0x51]), (PRICE, &[0x51])]);
     let parent_id = sha256d(&parent);
     let payment = raw_spend(&[(parent_id, 0)], &[(PRICE, &pays)]);
-    let beef = written(&[(&parent, true), (&payment, false), (&payment, false)]);
-    let last = display(&sha256d(&payment));
+    let sibling = raw_spend(&[(parent_id, 1)], &[(PRICE, &[0x52])]);
+    let payment_id = sha256d(&payment);
+    let plain = written(&[(&parent, true), (&payment, false), (&sibling, false)]);
+    let sent = atomic(&payment_id, &plain);
+    let mut whole = Beef::from_binary(&plain).unwrap();
+    let closure = whole
+        .to_binary_atomic(Txid::from_hex(&display(&payment_id)).unwrap())
+        .unwrap();
+    assert_ne!(closure, sent);
     let app = app(headers_answering_root(&display(&parent_id)));
     let (status, _, body) = send(
         &app,
         Some(&identity(SENDER_KEY)),
-        Some(payment_header(&prefix, &beef)),
+        Some(payment_header(&prefix, &sent)),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        body,
-        json!({
-            "status": "error",
-            "code": "ERR_SUBJECT_NOT_DETERMINED",
-            "description": format!("This door judges the transaction written last and cannot tell whether another entry of this BEEF spends it: {last}, written last, is also written before it. Write each transaction once with the payment last, or name the payment with an Atomic prefix."),
-            "last": last,
-            "reason": "RepeatedLastEntry",
-        })
-    );
-    assert_eq!(app.served.load(Ordering::SeqCst), 0);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tx"], B64.encode(&closure));
+    let held = Beef::from_binary(&closure).unwrap();
+    assert_eq!(held.txs().len(), 2);
 }
 
 #[tokio::test]
@@ -1505,7 +1568,7 @@ async fn a_spend_past_the_memory_budget_is_not_judged_422() {
     let parent = raw_spend(&[([0xAA; 32], 0)], &[(PRICE, &lock)]);
     let parent_id = sha256d(&parent);
     let payment = raw_spend(&[(parent_id, 0)], &[(PRICE, &pays)]);
-    let beef = written(&[(&parent, true), (&payment, false)]);
+    let beef = atomic(&sha256d(&payment), &written(&[(&parent, true), (&payment, false)]));
     let app = app(headers_answering_root(&display(&parent_id)));
     let (status, _, body) = send(
         &app,
@@ -1582,7 +1645,8 @@ impl HeaderService for TipStub {
 }
 
 /// A coinbase mined at `HEIGHT` (proven by a one-leaf BUMP) and the payment
-/// spending its output: `PRICE` to `script`. Returns the BEEF V2 and its root.
+/// spending its output: `PRICE` to `script`. Returns the Atomic BEEF naming
+/// the payment and its root.
 fn coinbase_spend_beef(script: &[u8]) -> (Vec<u8>, String) {
     let mut mined = 1u32.to_le_bytes().to_vec();
     mined.push(1);
@@ -1606,8 +1670,9 @@ fn coinbase_spend_beef(script: &[u8]) -> (Vec<u8>, String) {
     v.extend_from_slice(&[1, 0]);
     v.extend_from_slice(&mined);
     v.push(0);
-    v.extend_from_slice(&raw_tx(&txid, PRICE, script, 0));
-    (v, hex::encode(root))
+    let payment = raw_tx(&txid, PRICE, script, 0);
+    v.extend_from_slice(&payment);
+    (atomic_last(&v, payment.len()), hex::encode(root))
 }
 
 #[tokio::test]
