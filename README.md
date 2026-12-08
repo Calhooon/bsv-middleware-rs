@@ -39,7 +39,7 @@ about the payment and is never an acceptance.
 | `WrongScript` | The output is not locked to the expected BRC-29 script. |
 | `NoHeaderService` | No header service is configured: a server fault, checked before anything else. |
 | `RootMismatch` | The header at the proof's height carries a different merkle root. |
-| `Unverifiable` | The payment cannot be verified; `UnverifiableReason::is_server_side()` says whether the server (header lookup failed, mining context unavailable) or the payer is why. |
+| `Unverifiable` | The payment cannot be verified; `UnverifiableReason::is_server_side()` says whether the server (header lookup failed, mining tip unreadable) or the payer is why; `is_decline()` marks a payment not judged at a bound of this host (its size, a script's memory, a check that reads the chain's tip where the host names none through `HeaderService::mining_tip`). |
 
 `verify_payment_output_only` and its async form check the output alone (no
 header service, no BEEF structure, no spends, no roots), for a host whose next
