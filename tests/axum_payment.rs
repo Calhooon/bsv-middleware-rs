@@ -1177,8 +1177,27 @@ async fn all_22_vector_cases_reach_the_axum_door() {
     println!("22 of 22 cases through the Axum door");
 }
 
+/// A header service whose tip lookup fails.
+struct TipFails(String);
+
+#[async_trait]
+impl HeaderService for TipFails {
+    async fn merkle_root_at(&self, height: u32) -> Result<String, HeaderLookupError> {
+        if height == HEIGHT {
+            Ok(self.0.clone())
+        } else {
+            Err(HeaderLookupError("not indexed".into()))
+        }
+    }
+    async fn mining_tip(
+        &self,
+    ) -> Result<Option<bsv_rs::transaction::beef_stream::ChainTip>, HeaderLookupError> {
+        Err(HeaderLookupError("tip: timed out".into()))
+    }
+}
+
 #[tokio::test]
-async fn missing_mining_context_is_503_and_never_served() {
+async fn a_time_lock_is_503_when_the_tip_cannot_be_read_and_422_when_none_is_named() {
     let prefix = prefix();
     let script = payer_script(SENDER_KEY, &prefix);
     let (mut beef, root) = chain_beef(1, PRICE, &script, 0);
@@ -1187,21 +1206,32 @@ async fn missing_mining_context_is_503_and_never_served() {
     beef[subject_at + 42..subject_at + 46].copy_from_slice(&0u32.to_le_bytes());
     let end = beef.len();
     beef[end - 4..].copy_from_slice(&1u32.to_le_bytes());
-    let app = app(headers_answering_root(&root));
-    let (status, _, body) = send_with_body(
-        &app,
-        Some(&identity(SENDER_KEY)),
-        Some(body_payment_header(&prefix)),
-        in_pieces(&beef, 7),
-    )
-    .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["code"], "ERR_PAYMENT_UNAVAILABLE");
-    assert!(
-        body["description"].as_str().unwrap().contains("Finality"),
-        "{body}"
-    );
-    assert_eq!(app.served.load(Ordering::SeqCst), 0);
+    let cases: [(Arc<dyn HeaderService>, StatusCode, &str); 2] = [
+        (
+            Arc::new(TipFails(root.clone())),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ERR_PAYMENT_UNAVAILABLE",
+        ),
+        (
+            Arc::new(StubHeaders(Ok(root), Mutex::new(Vec::new()))),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "ERR_PAYMENT_NOT_JUDGED",
+        ),
+    ];
+    for (headers, expected, code) in cases {
+        issued(prefix.clone());
+        let app = app(Some(headers));
+        let (status, _, body) = send_with_body(
+            &app,
+            Some(&identity(SENDER_KEY)),
+            Some(body_payment_header(&prefix)),
+            in_pieces(&beef, 7),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}");
+        assert_eq!(body["code"], code);
+        assert_eq!(app.served.load(Ordering::SeqCst), 0);
+    }
 }
 
 /// A 32-byte prefix built exactly as v0.6.5's `create_derivation_prefix`
@@ -1525,5 +1555,106 @@ async fn a_suffix_past_the_wallets_key_id_bound_is_the_payers_400() {
             assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{suffix_len}: {body}");
         }
         assert_eq!(app.served.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// A host's header service with the root at `HEIGHT` and, when named, its
+/// mining tip.
+struct TipStub {
+    root: String,
+    tip: Option<bsv_rs::transaction::beef_stream::ChainTip>,
+}
+
+#[async_trait]
+impl HeaderService for TipStub {
+    async fn merkle_root_at(&self, height: u32) -> Result<String, HeaderLookupError> {
+        if height == HEIGHT {
+            Ok(self.root.clone())
+        } else {
+            Err(HeaderLookupError("not indexed".into()))
+        }
+    }
+    async fn mining_tip(
+        &self,
+    ) -> Result<Option<bsv_rs::transaction::beef_stream::ChainTip>, HeaderLookupError> {
+        Ok(self.tip)
+    }
+}
+
+/// A coinbase mined at `HEIGHT` (proven by a one-leaf BUMP) and the payment
+/// spending its output: `PRICE` to `script`. Returns the BEEF V2 and its root.
+fn coinbase_spend_beef(script: &[u8]) -> (Vec<u8>, String) {
+    let mut mined = 1u32.to_le_bytes().to_vec();
+    mined.push(1);
+    mined.extend_from_slice(&[0u8; 32]);
+    mined.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    mined.push(0);
+    mined.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    mined.push(1);
+    mined.extend_from_slice(&(10 * PRICE).to_le_bytes());
+    mined.extend_from_slice(&[1, 0x51]);
+    mined.extend_from_slice(&0u32.to_le_bytes());
+    let txid = sha256d(&mined);
+    let mut root = txid;
+    root.reverse();
+    let mut v = 0xEFBE_0002u32.to_le_bytes().to_vec();
+    v.push(1);
+    v.extend(to_var_int(u64::from(HEIGHT)));
+    v.extend_from_slice(&[1, 1, 0, 2]);
+    v.extend_from_slice(&txid);
+    v.push(2);
+    v.extend_from_slice(&[1, 0]);
+    v.extend_from_slice(&mined);
+    v.push(0);
+    v.extend_from_slice(&raw_tx(&txid, PRICE, script, 0));
+    (v, hex::encode(root))
+}
+
+#[tokio::test]
+async fn a_coinbase_spend_at_a_host_naming_its_tip_is_judged_and_served() {
+    let prefix = prefix();
+    let (beef, root) = coinbase_spend_beef(&payer_script(SENDER_KEY, &prefix));
+    let tip = bsv_rs::transaction::beef_stream::ChainTip::new(HEIGHT + 99, 1_700_000_000);
+    let headers: Arc<dyn HeaderService> = Arc::new(TipStub {
+        root,
+        tip: Some(tip),
+    });
+    let app = app(Some(headers));
+    let (status, _, body) = send(
+        &app,
+        Some(&identity(SENDER_KEY)),
+        Some(payment_header(&prefix, &beef)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_coinbase_spend_at_a_host_naming_no_tip_is_422_not_judged_never_503() {
+    let prefix = prefix();
+    let (beef, root) = coinbase_spend_beef(&payer_script(SENDER_KEY, &prefix));
+    // The provided method, and a host that names none.
+    let hosts: [Arc<dyn HeaderService>; 2] = [
+        Arc::new(StubHeaders(Ok(root.clone()), Mutex::new(Vec::new()))),
+        Arc::new(TipStub { root, tip: None }),
+    ];
+    for headers in hosts {
+        issued(prefix.clone());
+        let app = app(Some(headers));
+        let (status, _, body) = send(
+            &app,
+            Some(&identity(SENDER_KEY)),
+            Some(payment_header(&prefix, &beef)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["code"], "ERR_PAYMENT_NOT_JUDGED");
+        let description = body["description"].as_str().unwrap();
+        assert!(description.contains("Not judged"), "{description}");
+        assert!(description.contains("names no mining tip"), "{description}");
+        assert!(
+            description.contains("no verdict on the payment"),
+            "{description}"
+        );
     }
 }

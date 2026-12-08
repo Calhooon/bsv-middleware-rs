@@ -72,10 +72,11 @@
 
 use async_trait::async_trait;
 use bsv_rs::primitives::PublicKey;
+pub use bsv_rs::transaction::beef_stream::ChainTip;
 use bsv_rs::transaction::beef_stream::{display_hex, Hash32, Step, TxBody};
 use bsv_rs::transaction::{
-    AlwaysValidChainTracker, AsyncStreamVerifier, BeefDecoder, Element, LastEntrySpend, Progress,
-    Refusal, StreamVerifier, Transaction, Verdict, ATOMIC_BEEF, BEEF_V1, BEEF_V2,
+    AsyncStreamVerifier, BeefDecoder, ChainTracker, ChainTrackerError, Element, LastEntrySpend,
+    Progress, Refusal, StreamVerifier, Transaction, Verdict, ATOMIC_BEEF, BEEF_V1, BEEF_V2,
 };
 use bsv_rs::wallet::{Counterparty, GetPublicKeyArgs, ProtoWallet, Protocol, SecurityLevel};
 use std::io::Read;
@@ -159,8 +160,9 @@ pub enum PaymentVerdict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UnverifiableReason {
-    /// The verifier has no mining tip for a contextual check. A server
-    /// integration fault (5xx), never an invalid transaction verdict.
+    /// The verifier has no mining tip for a contextual check: the host's
+    /// header service could not answer [`HeaderService::mining_tip`]. A
+    /// server-side condition (5xx), never an invalid transaction verdict.
     MiningContextUnavailable {
         /// Transaction or input offset.
         offset: u64,
@@ -169,6 +171,23 @@ pub enum UnverifiableReason {
         /// Input, when named.
         input: Option<u32>,
         /// Check whose context is absent.
+        check: MiningCheck,
+    },
+    /// Not judged: the payment needs the chain's tip for a check (a spend of
+    /// a coinbase output, judged by its depth; a time-locked transaction,
+    /// judged for its finality), and this host names no mining tip
+    /// ([`HeaderService::mining_tip`] answers `None`). A bound of this host,
+    /// not a rule of the chain, and no verdict on the payment
+    /// ([`is_decline`](Self::is_decline)); the Axum gate answers it 422
+    /// `ERR_PAYMENT_NOT_JUDGED`.
+    MiningTipNotNamed {
+        /// Transaction or input offset.
+        offset: u64,
+        /// Spending transaction in display hex.
+        txid: String,
+        /// Input, when named.
+        input: Option<u32>,
+        /// The check that reads the tip.
         check: MiningCheck,
     },
     /// The BEEF's bytes are invalid: the offset of the byte and one of the
@@ -294,7 +313,7 @@ impl UnverifiableReason {
     /// `ERR_PAYMENT_NOT_JUDGED`.
     pub fn is_decline(&self) -> bool {
         match self {
-            Self::SizeNotJudged { .. } => true,
+            Self::SizeNotJudged { .. } | Self::MiningTipNotNamed { .. } => true,
             Self::SpendRefused { why, .. } => why.is_decline(),
             _ => false,
         }
@@ -347,6 +366,25 @@ impl std::fmt::Display for UnverifiableReason {
         match self {
             Self::MiningContextUnavailable { offset, txid, input, check } => {
                 write!(f, "mining context unavailable for {:?}: transaction {} at offset {} input {:?}", check, txid, offset, input)
+            }
+            Self::MiningTipNotNamed { txid, input, check, .. } => {
+                write!(f, "Not judged: transaction {txid}")?;
+                if let Some(input) = input {
+                    write!(f, " input {input}")?;
+                }
+                let what = match check {
+                    MiningCheck::CoinbaseMaturity => {
+                        " spends a coinbase output, whose maturity is judged by its depth below the chain's tip"
+                    }
+                    MiningCheck::Finality => {
+                        " is time-locked, and its finality is judged against the chain's tip"
+                    }
+                    _ => " needs the chain's tip for a check",
+                };
+                write!(
+                    f,
+                    "{what}, and this host names no mining tip: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins."
+                )
             }
             Self::InvalidBeef { offset, kind, .. } => {
                 write!(f, "BEEF is invalid at offset {}: {:?}", offset, kind)
@@ -441,6 +479,21 @@ pub struct HeaderLookupError(pub String);
 pub trait HeaderService: Send + Sync {
     /// The merkle root (hex) of the block at `height`, or why it cannot say.
     async fn merkle_root_at(&self, height: u32) -> Result<String, HeaderLookupError>;
+
+    /// The chain's tip, for the checks that read it: a spend of a coinbase
+    /// output (judged by its depth below the tip) and a time-locked
+    /// transaction (judged for its finality). The full checks ask it once,
+    /// and only for a payment whose BEEF holds such a check, in either
+    /// order of its entries.
+    ///
+    /// `Ok(None)`, the provided answer, names no tip: such a payment is not
+    /// judged here, [`UnverifiableReason::MiningTipNotNamed`] (the Axum
+    /// gate's 422 `ERR_PAYMENT_NOT_JUDGED`). `Err` is the service unable to
+    /// answer: [`UnverifiableReason::MiningContextUnavailable`], the
+    /// server's own condition (503).
+    async fn mining_tip(&self) -> Result<Option<ChainTip>, HeaderLookupError> {
+        Ok(None)
+    }
 }
 
 /// One payment to verify: the output that is paid, the script it must carry
@@ -535,22 +588,31 @@ pub async fn verify_payment<R: Read>(
         return Ok(PaymentVerdict::NoHeaderService);
     };
     let mut tap = Tap::new(payment);
+    let roots = RootsAskedAfter::default();
     let source = Tee {
         source: transaction,
         tap: &mut tap,
+        held: Vec::new(),
+        tip_asked: false,
     };
-    let mut reader = StreamVerifier::new(source, RootsAskedAfter, None);
+    let mut reader = StreamVerifier::new(source, &roots, None);
     reader.set_memory_limit(Some(SCRIPT_MEMORY_LIMIT));
     let verdict = loop {
-        if let Progress::Verdict(verdict) = reader.step()? {
-            break verdict;
+        match reader.step() {
+            Ok(Progress::Verdict(verdict)) => break verdict,
+            Ok(_) => {}
+            // The tee holds the chunk that needs the tip: asked once, here,
+            // before the reader takes that chunk.
+            Err(e) if TipWanted::is(&e) => roots.ask(headers).await,
+            Err(e) => return Err(e),
         }
     };
     // Whether an unproven entry spends the transaction written last: the
     // reader's own answer, read after its verdict, no state of this crate.
     let last_entry = reader.last_entry_spend();
     drop(reader);
-    tap.conclude(verdict, last_entry, headers).await
+    tap.conclude(verdict, last_entry, headers, roots.answer())
+        .await
 }
 
 /// [`verify_payment`] over a source that yields its chunks asynchronously
@@ -570,22 +632,23 @@ pub async fn verify_payment_async<S: AsyncByteSource>(
         return Ok(PaymentVerdict::NoHeaderService);
     };
     let mut tap = Tap::new(payment);
+    let roots = RootsAskedAfter::default();
     let mut source = AsyncTee {
         source: transaction,
         tap: &mut tap,
+        roots: &roots,
+        headers,
+        tip_asked: false,
     };
-    let granted = AlwaysValidChainTracker::new(0);
     let mut reader = AsyncStreamVerifier::new(None);
     reader.set_memory_limit(Some(SCRIPT_MEMORY_LIMIT));
-    let verdict = reader
-        .run(&mut source, &granted)
-        .await
-        .map_err(|e| match e {
-            bsv_rs::transaction::beef_stream::AsyncVerifyError::Source(e) => e,
-            other => std::io::Error::other(other.to_string()),
-        })?;
+    let verdict = reader.run(&mut source, &roots).await.map_err(|e| match e {
+        bsv_rs::transaction::beef_stream::AsyncVerifyError::Source(e) => e,
+        other => std::io::Error::other(other.to_string()),
+    })?;
     let last_entry = reader.last_entry_spend();
-    tap.conclude(verdict, last_entry, headers).await
+    let tip = roots.answer();
+    tap.conclude(verdict, last_entry, headers, tip).await
 }
 
 /// The output check alone: no header service, no BEEF structure, no spends,
@@ -688,12 +751,95 @@ fn leads_with_beef(lead: &[u8]) -> bool {
 /// The reader's headers while the BEEF streams: every root is granted here
 /// and held to the header service afterwards, lowest height first, once the
 /// output is judged ([`Tap::conclude`]). The reader's verdict hands the roots
-/// back; none is accepted unasked.
-struct RootsAskedAfter;
+/// back; none is accepted unasked. The mining tip is the host's
+/// ([`HeaderService::mining_tip`]), asked at most once, when the tap sees a
+/// check that reads it.
+#[derive(Default)]
+struct RootsAskedAfter {
+    tip: std::sync::Mutex<TipAnswer>,
+}
+
+/// The host's answer to [`HeaderService::mining_tip`] for one payment.
+#[derive(Debug, Clone, Default)]
+enum TipAnswer {
+    /// Not asked: the payment holds no check that reads the tip.
+    #[default]
+    NotAsked,
+    /// The host's tip.
+    Named(ChainTip),
+    /// The host names no tip.
+    NotNamed,
+    /// The host's service could not answer.
+    Failed,
+}
+
+impl RootsAskedAfter {
+    async fn ask(&self, headers: &dyn HeaderService) {
+        let answer = match headers.mining_tip().await {
+            Ok(Some(tip)) => TipAnswer::Named(tip),
+            Ok(None) => TipAnswer::NotNamed,
+            Err(_) => TipAnswer::Failed,
+        };
+        *self.tip.lock().unwrap_or_else(|e| e.into_inner()) = answer;
+    }
+
+    fn answer(&self) -> TipAnswer {
+        self.tip.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn named(&self) -> Option<ChainTip> {
+        match self.answer() {
+            TipAnswer::Named(tip) => Some(tip),
+            _ => None,
+        }
+    }
+}
 
 impl bsv_rs::transaction::Headers for RootsAskedAfter {
     fn carries(&self, _height: u64, _root: &Hash32) -> bool {
         true
+    }
+    fn mining_tip(&self) -> Option<ChainTip> {
+        self.named()
+    }
+}
+
+#[async_trait]
+impl ChainTracker for RootsAskedAfter {
+    async fn is_valid_root_for_height(
+        &self,
+        _root: &str,
+        _height: u32,
+    ) -> Result<bool, ChainTrackerError> {
+        Ok(true)
+    }
+    async fn current_height(&self) -> Result<u32, ChainTrackerError> {
+        Ok(0)
+    }
+    async fn mining_tip(&self) -> Result<Option<ChainTip>, ChainTrackerError> {
+        Ok(self.named())
+    }
+}
+
+/// The tee's pause: it holds the chunk whose element needs the mining tip
+/// until the door has asked it ([`verify_payment`]).
+#[derive(Debug)]
+struct TipWanted;
+
+impl std::fmt::Display for TipWanted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the mining tip is asked before the reader reads on")
+    }
+}
+
+impl std::error::Error for TipWanted {}
+
+impl TipWanted {
+    fn error() -> std::io::Error {
+        std::io::Error::other(TipWanted)
+    }
+    fn is(e: &std::io::Error) -> bool {
+        e.get_ref().is_some_and(|inner| inner.is::<TipWanted>())
     }
 }
 
@@ -715,6 +861,12 @@ struct Tap<'p> {
     /// The transaction written last in full, so far: the one the reader's
     /// `last_entry_spend` speaks of.
     last: Option<Hash32>,
+    /// A proven coinbase, and an unproven transaction, have been noted: a
+    /// spend of the coinbase is judged by its depth, in either order.
+    proven_coinbase: bool,
+    unproven: bool,
+    /// A check that reads the mining tip is in the BEEF read so far.
+    needs_tip: bool,
 }
 
 impl<'p> Tap<'p> {
@@ -727,6 +879,9 @@ impl<'p> Tap<'p> {
             unanchored: false,
             beyond_headers: None,
             last: None,
+            proven_coinbase: false,
+            unproven: false,
+            needs_tip: false,
         }
     }
 
@@ -769,6 +924,20 @@ impl<'p> Tap<'p> {
                 if bump_index.is_none() && body.inputs.is_empty() {
                     self.unanchored = true;
                 }
+                if bump_index.is_some()
+                    && body.inputs.len() == 1
+                    && body.inputs[0].prev == [0; 32]
+                    && body.inputs[0].vout == u32::MAX
+                {
+                    self.proven_coinbase = true;
+                }
+                self.unproven |= bump_index.is_none();
+                // The checks the reader judges against the tip: an unproven
+                // transaction's time lock, and a spend of a proven coinbase.
+                self.needs_tip |= (bump_index.is_none()
+                    && body.lock_time != 0
+                    && body.inputs.iter().any(|i| i.sequence != u32::MAX))
+                    || (self.proven_coinbase && self.unproven);
                 self.last = Some(*txid);
                 let subject = match self.decoder.subject() {
                     Some(named) => named == *txid && self.paid.is_none(),
@@ -789,6 +958,7 @@ impl<'p> Tap<'p> {
         verdict: Verdict,
         last_entry: LastEntrySpend,
         headers: &dyn HeaderService,
+        tip: TipAnswer,
     ) -> std::io::Result<PaymentVerdict> {
         let named = self.decoder.subject().is_some();
         let Tap {
@@ -800,6 +970,22 @@ impl<'p> Tap<'p> {
         } = self;
         let roots = match verdict {
             Verdict::Valid { roots, .. } => roots,
+            // The tip was asked and the host names none: not judged here.
+            Verdict::Unverifiable {
+                offset,
+                txid,
+                input,
+                check,
+            } if matches!(tip, TipAnswer::NotNamed) => {
+                return Ok(PaymentVerdict::Unverifiable(
+                    UnverifiableReason::MiningTipNotNamed {
+                        offset,
+                        txid: display_hex(&txid),
+                        input,
+                        check,
+                    },
+                ))
+            }
             Verdict::Unverifiable {
                 offset,
                 txid,
@@ -975,23 +1161,46 @@ fn last_written_refusal(
 }
 
 /// The source, with each chunk the reader takes shown to the tap.
+///
+/// When the chunk shows the tap a check that reads the mining tip, the tee
+/// holds it and answers [`TipWanted`]; the door asks the tip and steps the
+/// reader again, which then takes the chunk held. Once per payment.
 struct Tee<'t, 'p, R> {
     source: R,
     tap: &'t mut Tap<'p>,
+    held: Vec<u8>,
+    tip_asked: bool,
 }
 
 impl<R: Read> Read for Tee<'_, '_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.held.is_empty() {
+            let n = buf.len().min(self.held.len());
+            buf[..n].copy_from_slice(&self.held[..n]);
+            self.held.drain(..n);
+            return Ok(n);
+        }
         let n = self.source.read(buf)?;
         self.tap.feed(&buf[..n]);
+        if self.tap.needs_tip && !self.tip_asked {
+            self.tip_asked = true;
+            self.held.extend_from_slice(&buf[..n]);
+            return Err(TipWanted::error());
+        }
         Ok(n)
     }
 }
 
 /// [`Tee`] over an asynchronous source.
+///
+/// The mining tip is asked once, before the reader takes the chunk that shows
+/// the tap a check that reads it.
 struct AsyncTee<'t, 'p, S> {
     source: &'t mut S,
     tap: &'t mut Tap<'p>,
+    roots: &'t RootsAskedAfter,
+    headers: &'t dyn HeaderService,
+    tip_asked: bool,
 }
 
 impl<S: AsyncByteSource> AsyncByteSource for AsyncTee<'_, '_, S> {
@@ -999,6 +1208,10 @@ impl<S: AsyncByteSource> AsyncByteSource for AsyncTee<'_, '_, S> {
         let chunk = self.source.next_chunk().await?;
         if let Some(chunk) = &chunk {
             self.tap.feed(chunk);
+        }
+        if self.tap.needs_tip && !self.tip_asked {
+            self.tip_asked = true;
+            self.roots.ask(self.headers).await;
         }
         Ok(chunk)
     }
@@ -2159,7 +2372,7 @@ mod tests {
 
     /// The verdicts of the full check, `verify_payment` and
     /// `verify_payment_async`, read whole and in chunks of 1 and 7 bytes.
-    async fn every_full_door(bytes: &[u8], headers: &StubHeaders) -> Vec<PaymentVerdict> {
+    async fn every_full_door(bytes: &[u8], headers: &dyn HeaderService) -> Vec<PaymentVerdict> {
         let p = payment(0, OP_TRUE);
         let mut verdicts = Vec::new();
         for chunk in [1, 7, 4096] {
@@ -2330,37 +2543,201 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_spend_of_a_coinbase_is_answered_alike_whichever_is_written_first() {
-        // A proven coinbase and the payment spending it. This door names no
-        // mining tip, so a coinbase spend is not judged here: the same
-        // server-side answer in either order, and under a prefix.
+    /// A host's header service with its mining tip named (`Ok(Some)`),
+    /// named as none (`Ok(None)`), or not answered (`Err`); each time the tip
+    /// is asked is counted.
+    struct TipHeaders {
+        roots: StubHeaders,
+        tip: Result<Option<ChainTip>, HeaderLookupError>,
+        tip_asked: Mutex<usize>,
+    }
+
+    impl TipHeaders {
+        fn new(root: &str, tip: Result<Option<ChainTip>, HeaderLookupError>) -> Self {
+            Self {
+                roots: StubHeaders::answering(HEIGHT, Ok(root.to_string())),
+                tip,
+                tip_asked: Mutex::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl HeaderService for TipHeaders {
+        async fn merkle_root_at(&self, height: u32) -> Result<String, HeaderLookupError> {
+            self.roots.merkle_root_at(height).await
+        }
+        async fn mining_tip(&self) -> Result<Option<ChainTip>, HeaderLookupError> {
+            *self.tip_asked.lock().unwrap() += 1;
+            self.tip.clone()
+        }
+    }
+
+    /// A proven coinbase at `HEIGHT` and the payment spending it, written in
+    /// order, child first under a prefix, in order under a prefix, and child
+    /// first with no prefix (where the coinbase is written last).
+    fn coinbase_spends() -> ([Vec<u8>; 4], String) {
         let mined = coinbase(&[(PRICE, OP_TRUE.to_vec())]);
         let pays = spending(&mined, &[(PRICE, OP_TRUE.to_vec())]);
         let (in_order, root) = beef_written(&[Entry::Proven(&mined), Entry::Raw(&pays)]);
         let (child_first, _) = beef_written(&[Entry::Raw(&pays), Entry::Proven(&mined)]);
-        for bytes in [
-            in_order.clone(),
-            atomic(&pays, &in_order),
-            atomic(&pays, &child_first),
-            child_first,
-        ] {
-            let headers = StubHeaders::answering(HEIGHT, Ok(root.clone()));
-            for verdict in every_full_door(&bytes, &headers).await {
+        (
+            [
+                in_order.clone(),
+                atomic(&pays, &child_first),
+                atomic(&pays, &in_order),
+                child_first,
+            ],
+            root,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_coinbase_spend_at_a_host_naming_its_tip_is_judged_whichever_is_written_first() {
+        let (bytes, root) = coinbase_spends();
+        // A tip 99 blocks above the coinbase: the next block is 100 deep.
+        let mature = ChainTip::new(HEIGHT + 99, 1_700_000_000);
+        for (n, bytes) in bytes.iter().enumerate() {
+            let headers = TipHeaders::new(&root, Ok(Some(mature)));
+            let verdicts = every_full_door(bytes, &headers).await;
+            for verdict in &verdicts {
+                if n == 3 {
+                    // No prefix: the coinbase, written last, is spent by an
+                    // unproven entry, so it is not the payment.
+                    assert!(
+                        matches!(
+                            verdict,
+                            PaymentVerdict::Unverifiable(UnverifiableReason::SubjectNotLast { .. })
+                        ),
+                        "{n}: {verdict:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        *verdict,
+                        PaymentVerdict::Verified { satoshis: PRICE },
+                        "{n}"
+                    );
+                }
+            }
+            // Asked once by each door.
+            assert_eq!(*headers.tip_asked.lock().unwrap(), verdicts.len(), "{n}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_coinbase_spend_under_100_blocks_deep_is_the_payers_premature_spend() {
+        let (bytes, root) = coinbase_spends();
+        let young = ChainTip::new(HEIGHT + 98, 1_700_000_000);
+        for (n, bytes) in bytes.iter().enumerate() {
+            let headers = TipHeaders::new(&root, Ok(Some(young)));
+            let verdicts = every_full_door(bytes, &headers).await;
+            for verdict in &verdicts {
                 assert!(
                     matches!(
-                        &verdict,
+                        verdict,
                         PaymentVerdict::Unverifiable(
-                            reason @ UnverifiableReason::MiningContextUnavailable {
+                            reason @ UnverifiableReason::SpendRefused {
+                                why: SpendRefusal::PrematureCoinbase { .. },
+                                ..
+                            }
+                        ) if !reason.is_decline() && !reason.is_server_side()
+                    ),
+                    "{n}: {verdict:?}"
+                );
+            }
+            assert_eq!(*headers.tip_asked.lock().unwrap(), verdicts.len(), "{n}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_coinbase_spend_at_a_host_naming_no_tip_is_not_judged_here() {
+        let (bytes, root) = coinbase_spends();
+        for (n, bytes) in bytes.iter().enumerate() {
+            // The provided method (no tip named), and a host answering none.
+            let plain = StubHeaders::answering(HEIGHT, Ok(root.clone()));
+            let none = TipHeaders::new(&root, Ok(None));
+            let mut verdicts = every_full_door(bytes, &plain).await;
+            let asked_none = every_full_door(bytes, &none).await;
+            assert_eq!(*none.tip_asked.lock().unwrap(), asked_none.len(), "{n}");
+            verdicts.extend(asked_none);
+            for verdict in &verdicts {
+                assert!(
+                    matches!(
+                        verdict,
+                        PaymentVerdict::Unverifiable(
+                            reason @ UnverifiableReason::MiningTipNotNamed {
                                 check: MiningCheck::CoinbaseMaturity,
                                 ..
                             }
-                        ) if reason.is_server_side()
+                        ) if reason.is_decline() && !reason.is_server_side()
                     ),
-                    "{verdict:?}"
+                    "{n}: {verdict:?}"
                 );
+                assert!(verdict.to_string().contains("Not judged"), "{verdict}");
             }
-            assert!(headers.asked.lock().unwrap().is_empty());
+            assert!(plain.asked.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tip_the_host_cannot_answer_is_the_servers_own_condition() {
+        let (bytes, root) = coinbase_spends();
+        let headers = TipHeaders::new(&root, Err(HeaderLookupError("tip: timed out".into())));
+        for verdict in every_full_door(&bytes[0], &headers).await {
+            assert!(
+                matches!(
+                    &verdict,
+                    PaymentVerdict::Unverifiable(
+                        reason @ UnverifiableReason::MiningContextUnavailable {
+                            check: MiningCheck::CoinbaseMaturity,
+                            ..
+                        }
+                    ) if reason.is_server_side()
+                ),
+                "{verdict:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_payment_spending_no_coinbase_never_asks_the_tip() {
+        let parent = spending(&coinbase(&[(1, vec![0x52])]), &[(PRICE, OP_TRUE.to_vec())]);
+        let subject = spending(&parent, &[(PRICE, OP_TRUE.to_vec())]);
+        let (beef, root) = beef_of(&[&parent, &subject], true);
+        let headers = TipHeaders::new(&root, Ok(Some(ChainTip::new(HEIGHT + 500, 1_700_000_000))));
+        for verdict in every_full_door(&beef, &headers).await {
+            assert_eq!(verdict, PaymentVerdict::Verified { satoshis: PRICE });
+        }
+        assert_eq!(*headers.tip_asked.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_time_locked_payment_is_judged_by_a_named_tip_and_not_judged_without_one() {
+        let parent = spending(&coinbase(&[(1, vec![0x52])]), &[(PRICE, OP_TRUE.to_vec())]);
+        let mut locked = spending(&parent, &[(PRICE, OP_TRUE.to_vec())]);
+        locked.set_lock_time(HEIGHT + 50);
+        locked.inputs_mut()[0].sequence = 0;
+        let (beef, root) = beef_of(&[&parent, &locked], true);
+        let named = TipHeaders::new(&root, Ok(Some(ChainTip::new(HEIGHT + 100, 1_700_000_000))));
+        let verdicts = every_full_door(&beef, &named).await;
+        for verdict in &verdicts {
+            assert_eq!(*verdict, PaymentVerdict::Verified { satoshis: PRICE });
+        }
+        assert_eq!(*named.tip_asked.lock().unwrap(), verdicts.len());
+        let none = StubHeaders::answering(HEIGHT, Ok(root));
+        for verdict in every_full_door(&beef, &none).await {
+            assert!(
+                matches!(
+                    &verdict,
+                    PaymentVerdict::Unverifiable(
+                        reason @ UnverifiableReason::MiningTipNotNamed {
+                            check: MiningCheck::Finality,
+                            ..
+                        }
+                    ) if reason.is_decline()
+                ),
+                "{verdict:?}"
+            );
         }
     }
 
