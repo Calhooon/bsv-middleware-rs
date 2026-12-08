@@ -11,19 +11,31 @@
 //!
 //! The gate runs after authentication (it reads the session identity from the
 //! request's [`AuthContext`], the payer the BRC-29 key is derived for) and
-//! before the handler. The flow and codes follow the reference express
-//! middleware (`[SRC] ts-stack@fb1b2da
-//! packages/middleware/payment-express-middleware/src/index.ts:244-327`):
-//! no auth is 500 `ERR_SERVER_MISCONFIGURED`; no `x-bsv-payment` header is
-//! 402 with a challenge; a header that does not parse is 400
-//! `ERR_MALFORMED_PAYMENT`; a prefix this server did not issue is 400
-//! `ERR_INVALID_DERIVATION_PREFIX`. The verdict is then answered in one match
-//! in [`require_payment`]; there the gate departs from the reference, which
-//! answers every refusal 400 (`index.ts:318-327`): a payment that pays the
-//! wrong key or too little is answered 402 with a fresh challenge, so the
-//! client can pay again; a spend declined at a bound of this host
-//! ([`UnverifiableReason::is_decline`]) is 422 `ERR_PAYMENT_NOT_JUDGED`, no
-//! verdict on the payment.
+//! before the handler. Its statuses and codes are the reference express
+//! middleware's (`[SRC] ts-stack@57c5f13
+//! packages/middleware/payment-express-middleware/src/index.ts`): no auth is
+//! 500 `ERR_SERVER_MISCONFIGURED` (`:398-406`); no `x-bsv-payment` header is
+//! 402 `ERR_PAYMENT_REQUIRED` with a challenge (`:195-209`); a header that
+//! does not parse, or whose transaction is not base64, is 400
+//! `ERR_MALFORMED_PAYMENT` (`:447-456`); a prefix this server did not issue
+//! is 400 `ERR_INVALID_DERIVATION_PREFIX` (`:469-477`); a transaction that is
+//! not Atomic BEEF, or that pays too little, is 400 `ERR_INVALID_PAYMENT`
+//! (`:479-487`); a payment presented again under a spent prefix is 409
+//! `ERR_PAYMENT_REPLAYED` (`:333-336`); a challenge that cannot be made, or
+//! a store that cannot be read, is 503 `ERR_PAYMENT_UNAVAILABLE` (`:212`,
+//! `:323-331`). A payment the client presented is never answered with a
+//! fresh 402: a client pays on a 402, and its payment is already sent.
+//!
+//! Every 503 of the gate means "retry the same request": its body carries
+//! `retryable: true` and the response `Retry-After: 5`
+//! ([`RETRY_AFTER_SECONDS`]). The prefix is not spent by a 503.
+//!
+//! Answers the reference has none for are this crate's own, listed in
+//! `docs/REFERENCE-DIFFERENCES.md`: a payment that pays the wrong key or
+//! fails its checks is 400 `ERR_INVALID_PAYMENT`; a spend declined at a
+//! bound of this host ([`UnverifiableReason::is_decline`]) is 422
+//! `ERR_PAYMENT_NOT_JUDGED`, no verdict on the payment; a header service
+//! that cannot answer is 503 `ERR_PAYMENT_UNAVAILABLE`, retryable.
 //!
 //! # Atomic BEEF only
 //!
@@ -56,12 +68,12 @@
 //! issues in its [`PaymentStorage`] for the store's TTL (the prefix's window)
 //! and consumes it when a payment under it is verified, before the handler
 //! runs. A second payment under the same prefix, whatever its transaction,
-//! is refused 402 `ERR_INVALID_DERIVATION_PREFIX` with a fresh challenge and
-//! never reaches the handler or its wallet; so is a prefix past its window or
-//! one the store never recorded. Here the gate departs from the reference,
-//! which checks the prefix by its HMAC alone and keys replay on the txid
-//! (`index.ts:297-316`, `:351-376`), so it takes a reused prefix with a new
-//! transaction as a new payment.
+//! is refused 409 `ERR_PAYMENT_REPLAYED`, the reference's answer to a
+//! payment presented again (`index.ts:333-336`), and never reaches the
+//! handler or its wallet; so is a prefix past its window or one the store
+//! never recorded. The reference checks the prefix by its HMAC alone and
+//! keys replay on the txid, so it takes a reused prefix with a new
+//! transaction as a new payment; this gate does not.
 //!
 //! # The body transport, and the most the gate reads of a payment
 //!
@@ -167,6 +179,9 @@ pub const PAYMENT_OUTPUT_INDEX: u32 = 0;
 /// transports this gate reads, the header alone (the reference's client knows
 /// `header` and `multipart`; the gate's body transport is its own).
 pub const PAYMENT_TRANSPORTS: &str = "header";
+
+/// The `Retry-After` of every 503 the gate answers, in seconds.
+pub const RETRY_AFTER_SECONDS: u64 = 5;
 
 /// How long an issued derivation prefix can be paid under when the gate keeps
 /// its own store: one hour. `[D]` the reference's prefix has no window.
@@ -421,8 +436,8 @@ pub async fn require_payment(
             let Ok(transaction) = STANDARD.decode(encoded) else {
                 return error(
                     StatusCode::BAD_REQUEST,
-                    "ERR_INVALID_PAYMENT",
-                    "The payment transaction is not base64.",
+                    "ERR_MALFORMED_PAYMENT",
+                    "The X-BSV-Payment header is malformed: its transaction is not base64.",
                 );
             };
             if !is_atomic(&transaction) {
@@ -463,8 +478,10 @@ pub async fn require_payment(
     let description = verdict.to_string();
     let satoshis_paid = match verdict {
         PaymentVerdict::Verified { satoshis } => satoshis,
+        // The reference's answer (`index.ts:479-487`), never a fresh 402:
+        // the client's payment is already sent.
         PaymentVerdict::Underpaid { .. } | PaymentVerdict::WrongScript { .. } => {
-            return challenge(&gate, "ERR_INVALID_PAYMENT", &description).await
+            return error(StatusCode::BAD_REQUEST, "ERR_INVALID_PAYMENT", &description)
         }
         PaymentVerdict::NoHeaderService => {
             return error(
@@ -524,11 +541,7 @@ pub async fn require_payment(
             )
         }
         PaymentVerdict::Unverifiable(reason) if reason.is_server_side() => {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "ERR_PAYMENT_UNAVAILABLE",
-                &description,
-            )
+            return unavailable(&format!("{description} Retry the same payment."))
         }
         PaymentVerdict::Unverifiable(_) => {
             return error(StatusCode::BAD_REQUEST, "ERR_INVALID_PAYMENT", &description)
@@ -543,18 +556,15 @@ pub async fn require_payment(
     {
         Ok(true) => {}
         Ok(false) => {
-            return challenge(
-                &gate,
-                "ERR_INVALID_DERIVATION_PREFIX",
-                "The payment derivation prefix was already used or has expired.",
+            return error(
+                StatusCode::CONFLICT,
+                "ERR_PAYMENT_REPLAYED",
+                "This payment was already used, or its derivation prefix has expired.",
             )
-            .await
         }
         Err(_) => {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "ERR_PAYMENT_UNAVAILABLE",
-                "Payment processing is temporarily unavailable.",
+            return unavailable(
+                "Payment processing is temporarily unavailable. Retry the same payment.",
             )
         }
     }
@@ -574,15 +584,11 @@ pub async fn require_payment(
     response
 }
 
-/// 402 with a fresh derivation prefix (`index.ts:183-208`), recorded in the
+/// 402 with a fresh derivation prefix (`index.ts:187-214`), recorded in the
 /// gate's store for its window; 503 if none can be made or recorded.
 async fn challenge(gate: &PaymentGate, code: &str, description: &str) -> Response {
     let Ok(prefix) = create_derivation_prefix(&gate.wallet) else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "ERR_PAYMENT_UNAVAILABLE",
-            "Payment processing is temporarily unavailable.",
-        );
+        return unavailable("Payment processing is temporarily unavailable. Retry the request.");
     };
     if gate
         .prefixes
@@ -590,11 +596,7 @@ async fn challenge(gate: &PaymentGate, code: &str, description: &str) -> Respons
         .await
         .is_err()
     {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "ERR_PAYMENT_UNAVAILABLE",
-            "Payment processing is temporarily unavailable.",
-        );
+        return unavailable("Payment processing is temporarily unavailable. Retry the request.");
     };
     let mut response = (
         StatusCode::PAYMENT_REQUIRED,
@@ -688,7 +690,27 @@ fn unreadable_body() -> Response {
     )
 }
 
-/// The reference's error body (`index.ts:124-137`).
+/// 503 `ERR_PAYMENT_UNAVAILABLE` (`index.ts:212`, `:325-330`), meant to be
+/// retried: `retryable: true` in the body and `Retry-After`.
+fn unavailable(description: &str) -> Response {
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(json!({
+            "status": "error",
+            "code": "ERR_PAYMENT_UNAVAILABLE",
+            "description": description,
+            "retryable": true,
+        })),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        HeaderValue::from(RETRY_AFTER_SECONDS),
+    );
+    response
+}
+
+/// The reference's error body (`index.ts:128-141`).
 fn error(status: StatusCode, code: &str, description: &str) -> Response {
     (
         status,
