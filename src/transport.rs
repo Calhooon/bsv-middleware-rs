@@ -1,10 +1,16 @@
-//! BRC-104 HTTP transport: header constants and binary payload serialization.
+//! BRC-104 HTTP transport: header constants and the signed payloads.
 //!
-//! This module provides the wire format for BSV authentication headers
-//! and the varint-based payload serialization used for message signing.
-//! Every varint is bsv-rs's canonical one (`bsv_rs::primitives::to_var_int`).
+//! The helpers follow BRC-104 as the reference's client and middleware
+//! implement it (ts-stack `packages/sdk/src/auth/clients/AuthFetch.ts`,
+//! `packages/middleware/auth-express-middleware/src/`): each preimage is
+//! bsv-rs's own payload ([`HttpRequest::to_payload`],
+//! [`HttpResponse::to_payload`]), the request ID first, an absent path,
+//! query or body written as the all-ones varint; the signed headers are
+//! chosen and sorted as the reference chooses and sorts them.
 
-use bsv_rs::primitives::to_var_int;
+use std::cmp::Ordering;
+
+use bsv_rs::auth::transports::{HttpRequest, HttpResponse};
 
 /// BRC-104 authentication header names.
 pub mod auth_headers {
@@ -28,9 +34,12 @@ pub struct HttpRequestData {
     pub method: String,
     /// URL path.
     pub path: String,
-    /// URL query string.
+    /// The URL's search: its query with the leading `?` (`"?a=1"`), empty
+    /// when the URL has no query or an empty one (the URL standard's
+    /// `search`, which the reference signs).
     pub search: String,
-    /// Headers as (name, value) pairs.
+    /// Headers as (name, value) pairs, as received; the signed ones are
+    /// chosen by [`filter_signable_headers`].
     pub headers: Vec<(String, String)>,
     /// Request body bytes.
     pub body: Vec<u8>,
@@ -39,11 +48,7 @@ pub struct HttpRequestData {
 impl HttpRequestData {
     /// Combines path and search into a full URL path.
     pub fn url(&self) -> String {
-        if self.search.is_empty() {
-            self.path.clone()
-        } else {
-            format!("{}?{}", self.path, self.search)
-        }
+        format!("{}{}", self.path, self.search)
     }
 
     /// Builds the binary payload for signature verification.
@@ -66,52 +71,46 @@ pub struct HttpResponseData {
     pub request_id: [u8; 32],
     /// HTTP status code.
     pub status: u16,
-    /// Response headers as (name, value) pairs.
+    /// Response headers as (name, value) pairs, as sent; the signed ones are
+    /// the `x-bsv-*` headers (not `x-bsv-auth*`) and `authorization`.
     pub headers: Vec<(String, String)>,
     /// Response body bytes.
     pub body: Vec<u8>,
 }
 
 impl HttpResponseData {
-    /// Builds the binary payload for response signing.
+    /// Builds the binary payload for response signing: bsv-rs's
+    /// [`HttpResponse`] payload over the signed headers, sorted as the
+    /// reference sorts them (its `buildResponsePayload`).
     pub fn to_payload(&self) -> Vec<u8> {
-        let mut payload = Vec::new();
-
-        // Version byte
-        payload.push(0x00);
-
-        // Request ID (32 bytes)
-        payload.extend_from_slice(&self.request_id);
-
-        // Status code as varint
-        payload.extend_from_slice(&to_var_int(self.status as u64));
-
-        // Number of headers as varint
-        let signable = filter_signable_headers(&self.headers);
-        payload.extend_from_slice(&to_var_int(signable.len() as u64));
-
-        // Each header: key_len + key + value_len + value
-        for (key, value) in &signable {
-            let key_bytes = key.as_bytes();
-            let value_bytes = value.as_bytes();
-            payload.extend_from_slice(&to_var_int(key_bytes.len() as u64));
-            payload.extend_from_slice(key_bytes);
-            payload.extend_from_slice(&to_var_int(value_bytes.len() as u64));
-            payload.extend_from_slice(value_bytes);
+        let mut headers: Vec<(String, String)> = self
+            .headers
+            .iter()
+            .filter_map(|(key, value)| {
+                let lower = key.to_lowercase();
+                ((lower.starts_with("x-bsv-") || lower == "authorization")
+                    && !lower.starts_with("x-bsv-auth"))
+                .then(|| (lower, value.clone()))
+            })
+            .collect();
+        headers.sort_by(|(a, _), (b, _)| reference_order(a, b));
+        HttpResponse {
+            request_id: self.request_id,
+            status: self.status,
+            headers,
+            body: self.body.clone(),
         }
-
-        // Body length as varint + body bytes
-        payload.extend_from_slice(&to_var_int(self.body.len() as u64));
-        payload.extend_from_slice(&self.body);
-
-        payload
+        .to_payload()
     }
 }
 
 /// Builds a binary request payload for BRC-104 signature verification.
 ///
-/// Format: version(1) || request_id(32) || method || path || search || headers || body
-/// All strings are varint-length-prefixed.
+/// bsv-rs's [`HttpRequest`] payload: request_id(32) || method || path ||
+/// search || signed headers || body, each varint-length-prefixed, an empty
+/// path, search or body written as the all-ones varint. `search` is the
+/// URL's search with its leading `?` ([`HttpRequestData::search`]); the
+/// signed headers are [`filter_signable_headers`] of `headers`.
 pub fn build_request_payload(
     request_id: &[u8; 32],
     method: &str,
@@ -120,70 +119,40 @@ pub fn build_request_payload(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Vec<u8> {
-    let mut payload = Vec::new();
-
-    // Version byte
-    payload.push(0x00);
-
-    // Request ID (32 bytes)
-    payload.extend_from_slice(request_id);
-
-    // Method
-    let method_bytes = method.as_bytes();
-    payload.extend_from_slice(&to_var_int(method_bytes.len() as u64));
-    payload.extend_from_slice(method_bytes);
-
-    // Path
-    let path_bytes = path.as_bytes();
-    payload.extend_from_slice(&to_var_int(path_bytes.len() as u64));
-    payload.extend_from_slice(path_bytes);
-
-    // Search/query
-    let search_bytes = search.as_bytes();
-    payload.extend_from_slice(&to_var_int(search_bytes.len() as u64));
-    payload.extend_from_slice(search_bytes);
-
-    // Headers (only signable ones)
-    let signable = filter_signable_headers(headers);
-    payload.extend_from_slice(&to_var_int(signable.len() as u64));
-    for (key, value) in &signable {
-        let key_bytes = key.as_bytes();
-        let value_bytes = value.as_bytes();
-        payload.extend_from_slice(&to_var_int(key_bytes.len() as u64));
-        payload.extend_from_slice(key_bytes);
-        payload.extend_from_slice(&to_var_int(value_bytes.len() as u64));
-        payload.extend_from_slice(value_bytes);
+    HttpRequest {
+        request_id: *request_id,
+        method: method.to_string(),
+        path: path.to_string(),
+        search: search.to_string(),
+        headers: filter_signable_headers(headers),
+        body: body.to_vec(),
     }
-
-    // Body
-    payload.extend_from_slice(&to_var_int(body.len() as u64));
-    payload.extend_from_slice(body);
-
-    payload
+    .to_payload()
 }
 
-/// Filters headers to only include those that should be signed.
+/// The request headers that are signed, in the order they are signed.
 ///
-/// Signable headers:
-/// - `x-bsv-*` (excluding `x-bsv-auth-*` which are protocol headers)
+/// As the reference's middleware chooses them (`writeRequestHeadersToWriter`):
+/// - `x-bsv-*`, except any name starting `x-bsv-auth`
 /// - `authorization`
-/// - `content-type`: the media type alone, parameters stripped, except
-///   `multipart/form-data` (in any case), whose value is signed whole,
-///   boundary included, as the reference's clients sign it
+/// - `content-type`, as the reference's `authenticatedContentType`: the
+///   media type alone (trimmed as ECMAScript trims), except
+///   `multipart/form-data` in any case, whose value is signed whole
+///
+/// Names are lower-cased and sorted as the reference sorts them
+/// (`localeCompare`, see [`reference_order`]).
 pub fn filter_signable_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     let mut result = Vec::new();
     for (key, value) in headers {
         let lower = key.to_lowercase();
-        if (lower.starts_with("x-bsv-") && !lower.starts_with("x-bsv-auth-"))
-            || lower == "authorization"
-        {
+        if lower.starts_with("x-bsv-auth") {
+            continue;
+        }
+        if lower.starts_with("x-bsv-") || lower == "authorization" {
             result.push((lower, value.clone()));
         } else if lower == "content-type" {
-            // The media type alone (e.g. "; charset=utf-8" dropped), except
-            // `multipart/form-data`, signed whole with its boundary, as the
-            // reference's clients sign it.
-            let media_type = value.split(';').next().unwrap_or(value).trim();
-            let signed = if media_type.eq_ignore_ascii_case("multipart/form-data") {
+            let media_type = js_trim(value.split(';').next().unwrap_or(value));
+            let signed = if media_type.to_lowercase() == "multipart/form-data" {
                 value.clone()
             } else {
                 media_type.to_string()
@@ -191,12 +160,55 @@ pub fn filter_signable_headers(headers: &[(String, String)]) -> Vec<(String, Str
             result.push((lower, signed));
         }
     }
+    result.sort_by(|(a, _), (b, _)| reference_order(a, b));
     result
+}
+
+/// ECMAScript's `String.prototype.trim`: Unicode's `White_Space` with
+/// U+FEFF and without U+0085.
+fn js_trim(value: &str) -> &str {
+    value.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
+}
+
+/// The order the reference sorts header names in, `a.localeCompare(b)`
+/// under the root collation, for the characters a header name holds: each
+/// character's primary weight (bsv-rs's collation table, `collation_latin1.txt`,
+/// for the token's punctuation, the digits and the small letters), compared
+/// in turn, a shorter name first; then the bytes. A character outside those
+/// sorts after them by its code point.
+fn reference_order(a: &str, b: &str) -> Ordering {
+    fn weight(c: char) -> u32 {
+        match c {
+            '_' => 8,
+            '-' => 9,
+            '!' => 13,
+            '.' => 17,
+            '\'' => 19,
+            '*' => 32,
+            '&' => 35,
+            '#' => 36,
+            '%' => 37,
+            '`' => 38,
+            '^' => 40,
+            '+' => 47,
+            '|' => 55,
+            '~' => 57,
+            '$' => 61,
+            '0'..='9' => 64 + (c as u32 - '0' as u32),
+            'a'..='z' => 74 + (c as u32 - 'a' as u32),
+            other => 1000 + other as u32,
+        }
+    }
+    a.chars()
+        .map(weight)
+        .cmp(b.chars().map(weight))
+        .then_with(|| a.cmp(b))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bsv_rs::primitives::to_var_int;
 
     // The three tests below ran the transport's own `write_varint`, deleted
     // in 0.5.0 for bsv-rs's `to_var_int`; they now hold the bytes the payload
@@ -215,14 +227,122 @@ mod tests {
         assert_eq!(result.len(), 3);
     }
 
-    // `write_varint(-1)` wrote `[0]`; no payload field can be negative (each
-    // is a `u16` status or a length), so bsv-rs's `u64` makes the case
-    // unwritable. The test now holds what the old one guarded: an empty body
-    // is written as the one byte 0.
+    /// The request preimage is the key library's `HttpRequest` payload: the
+    /// request ID first (no byte before it), and an absent path, query or
+    /// body written as the all-ones varint, as the reference writes them.
     #[test]
-    fn test_write_varint_negative() {
-        let payload = build_request_payload(&[0u8; 32], "", "", "", &[], &[]);
-        assert_eq!(payload, [&[0u8][..], &[0u8; 32], &[0, 0, 0, 0, 0]].concat());
+    fn an_empty_request_is_the_key_librarys_payload_with_absent_fields() {
+        let payload = build_request_payload(&[7u8; 32], "GET", "", "", &[], &[]);
+        let absent = [0xFFu8; 9];
+        let expected = [
+            &[7u8; 32][..],
+            &[3],
+            b"GET",
+            &absent,
+            &absent,
+            &[0],
+            &absent,
+        ]
+        .concat();
+        assert_eq!(payload, expected);
+        let library = bsv_rs::auth::transports::HttpRequest {
+            request_id: [7u8; 32],
+            method: "GET".into(),
+            path: String::new(),
+            search: String::new(),
+            headers: vec![],
+            body: vec![],
+        };
+        assert_eq!(payload, library.to_payload());
+    }
+
+    /// The signed request headers are sorted by name as the reference sorts
+    /// them (`localeCompare`): the low line before the hyphen, punctuation
+    /// before digits, digits before letters; their values unchanged.
+    #[test]
+    fn signed_request_headers_are_in_the_references_order() {
+        let headers: Vec<(String, String)> = [
+            ("X-Bsv-Zed", "z"),
+            ("x-bsv-a1", "digit"),
+            ("Content-Type", "text/plain; charset=utf-8"),
+            ("x-bsv-a-b", "hyphen"),
+            ("accept", "*/*"),
+            ("Authorization", "t"),
+            ("x-bsv-a_b", "low line"),
+            ("x-bsv-authx", "not signed: x-bsv-auth"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let names: Vec<String> = filter_signable_headers(&headers)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "authorization",
+                "content-type",
+                "x-bsv-a_b",
+                "x-bsv-a-b",
+                "x-bsv-a1",
+                "x-bsv-zed"
+            ]
+        );
+    }
+
+    /// The response preimage is the key library's `HttpResponse` payload:
+    /// its `x-bsv-*` headers (not `x-bsv-auth*`) and `authorization`, sorted
+    /// as the reference sorts them; no content type; an empty body absent.
+    #[test]
+    fn a_response_signs_its_x_bsv_and_authorization_headers_in_order() {
+        let response = HttpResponseData {
+            request_id: [9u8; 32],
+            status: 402,
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("X-Bsv-Payment-Version".into(), "1.0".into()),
+                ("x-bsv-auth-nonce".into(), "n".into()),
+                ("authorization".into(), "t".into()),
+                ("x-bsv-a-b".into(), "hyphen".into()),
+                ("x-bsv-a_b".into(), "low line".into()),
+            ],
+            body: vec![],
+        };
+        let library = bsv_rs::auth::transports::HttpResponse {
+            request_id: [9u8; 32],
+            status: 402,
+            headers: vec![
+                ("authorization".into(), "t".into()),
+                ("x-bsv-a_b".into(), "low line".into()),
+                ("x-bsv-a-b".into(), "hyphen".into()),
+                ("x-bsv-payment-version".into(), "1.0".into()),
+            ],
+            body: vec![],
+        };
+        assert_eq!(response.to_payload(), library.to_payload());
+    }
+
+    /// The content type is signed as the reference's
+    /// `authenticatedContentType`: trimmed as ECMAScript trims (U+FEFF too),
+    /// `multipart/form-data` whole.
+    #[test]
+    fn a_content_type_is_trimmed_as_the_reference_trims_it() {
+        let signed = |value: &str| {
+            filter_signable_headers(&[("content-type".to_string(), value.to_string())]).remove(0)
+        };
+        assert_eq!(
+            signed("\u{feff}application/json\u{feff}; charset=utf-8").1,
+            "application/json"
+        );
+        assert_eq!(
+            signed("\u{feff}multipart/form-data\u{feff}; boundary=b").1,
+            "\u{feff}multipart/form-data\u{feff}; boundary=b"
+        );
+        assert_eq!(
+            signed("\u{85}text/plain\u{85}; charset=utf-8").1,
+            "\u{85}text/plain\u{85}"
+        );
     }
 
     #[test]
@@ -239,10 +359,11 @@ mod tests {
         ];
         let result = filter_signable_headers(&headers);
         assert_eq!(result.len(), 3);
-        assert_eq!(result[0].0, "x-bsv-payment");
-        assert_eq!(result[1].0, "authorization");
-        assert_eq!(result[2].0, "content-type");
-        assert_eq!(result[2].1, "application/json"); // params stripped
+        // In the reference's order, not the order received.
+        assert_eq!(result[0].0, "authorization");
+        assert_eq!(result[1].0, "content-type");
+        assert_eq!(result[1].1, "application/json"); // params stripped
+        assert_eq!(result[2].0, "x-bsv-payment");
     }
 
     #[test]
@@ -277,7 +398,7 @@ mod tests {
             request_id: [0u8; 32],
             method: "GET".to_string(),
             path: "/api/test".to_string(),
-            search: "foo=bar".to_string(),
+            search: "?foo=bar".to_string(),
             headers: vec![],
             body: vec![],
         };

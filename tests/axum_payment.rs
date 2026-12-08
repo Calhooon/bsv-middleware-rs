@@ -595,14 +595,21 @@ fn chain_beef(links: usize, satoshis: u64, script: &[u8], padding: usize) -> (Ve
 }
 
 #[tokio::test]
-async fn the_challenge_names_both_transports() {
+async fn the_challenge_names_only_the_reference_transports_the_gate_reads() {
     let app = app(headers_answering_root(""));
     let (status, response, _) = send(&app, Some(&identity(SENDER_KEY)), None).await;
     assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
-    assert_eq!(PAYMENT_TRANSPORTS, "header,body");
+    let named = header(&response, payment_headers::TRANSPORTS).unwrap();
+    assert_eq!(named, PAYMENT_TRANSPORTS);
+    // Each name is one the reference's client knows ("header", "multipart")
+    // and one this gate reads: the header.
+    for name in named.split(',') {
+        assert_eq!(name, "header", "{named}");
+    }
+    // The key library's client reads it as the header transport alone.
     assert_eq!(
-        header(&response, payment_headers::TRANSPORTS),
-        Some(PAYMENT_TRANSPORTS)
+        bsv_rs::auth::clients::payment_transports_header(Some(named)).unwrap(),
+        (true, false)
     );
 }
 

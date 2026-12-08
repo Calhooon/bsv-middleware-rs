@@ -63,9 +63,11 @@
 //! for a payment a header cannot carry: the header's JSON names
 //! `derivationPrefix` and `derivationSuffix` and no `transaction`, and the
 //! request body is the BEEF's bytes as they are (no base64, no JSON). The 402
-//! challenge names both transports (`x-bsv-payment-transports: header,body`).
-//! The body transport is this crate's own; the reference at the pin has the
-//! header alone.
+//! challenge names the transports in the reference's names, and only those
+//! this gate reads: `x-bsv-payment-transports: header`. The body transport is
+//! this crate's own and has no name in the reference's list (`header`,
+//! `multipart`), so the challenge does not name it; a client that knows it
+//! may use it.
 //!
 //! The gate reads at most [`DEFAULT_PAYMENT_BYTES_LIMIT`] bytes of a payment
 //! (614,400, 600 KiB), or the figure the host names with
@@ -153,9 +155,10 @@ use crate::types::{AuthContext, StoredPayment};
 /// output 0 (`index.ts:339`).
 pub const PAYMENT_OUTPUT_INDEX: u32 = 0;
 
-/// The transports the challenge names: the reference's header, and the
-/// request body for a payment a header cannot carry.
-pub const PAYMENT_TRANSPORTS: &str = "header,body";
+/// The transports the challenge names: the reference's names for the
+/// transports this gate reads, the header alone (the reference's client knows
+/// `header` and `multipart`; the gate's body transport is its own).
+pub const PAYMENT_TRANSPORTS: &str = "header";
 
 /// How long an issued derivation prefix can be paid under when the gate keeps
 /// its own store: one hour. `[D]` the reference's prefix has no window.

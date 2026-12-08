@@ -56,7 +56,8 @@ The `axum` feature exports `PaymentGate`, `require_payment` and
 `AuthContext`) and before the handler. It accepts the payment in the
 `x-bsv-payment` header or, when that header names no `transaction`, as the
 request body, which it reads and verifies; the 402
-challenge names both transports (`x-bsv-payment-transports: header,body`).
+challenge names the transports in the reference's names, the header alone
+(`x-bsv-payment-transports: header`): the body transport is this crate's own.
 The gate reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes of a payment
 (614,400, 600 KiB), in the header or the body, or the figure the host names
 with `PaymentGate::with_payment_bytes_limit`; a larger payment is refused

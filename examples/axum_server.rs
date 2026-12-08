@@ -173,7 +173,7 @@ async fn auth_handshake(State(state): State<Arc<AppState>>, body: Bytes) -> Resp
     match state.wallet.create_signature(CreateSignatureArgs {
         data: Some(data),
         hash_to_directly_sign: None,
-        protocol_id: Protocol::new(SecurityLevel::App, "auth message signature"),
+        protocol_id: Protocol::new(SecurityLevel::Counterparty, "auth message signature"),
         key_id,
         counterparty: Some(Counterparty::Other(msg.identity_key.clone())),
         privileged: None,
@@ -282,7 +282,14 @@ async fn require_auth(
     // Capture request metadata before consuming body
     let method = request.method().to_string();
     let path = request.uri().path().to_string();
-    let query = request.uri().query().unwrap_or("").to_string();
+    // The URL's search as the reference signs it: the query with its `?`,
+    // empty when there is none.
+    let search = request
+        .uri()
+        .query()
+        .filter(|q| !q.is_empty())
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
     let raw_headers: Vec<(String, String)> = request
         .headers()
         .iter()
@@ -299,7 +306,7 @@ async fn require_auth(
 
     // Build BRC-104 binary payload and verify signature
     let payload =
-        build_request_payload(&request_id, &method, &path, &query, &signable, &body_bytes);
+        build_request_payload(&request_id, &method, &path, &search, &signable, &body_bytes);
 
     let peer_key = match PublicKey::from_hex(&identity_hex) {
         Ok(k) => k,
