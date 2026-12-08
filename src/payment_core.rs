@@ -2309,6 +2309,40 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_spend_of_a_coinbase_is_answered_alike_whichever_is_written_first() {
+        // A proven coinbase and the payment spending it. This door names no
+        // mining tip, so a coinbase spend is not judged here: the same
+        // server-side answer in either order, and under a prefix.
+        let mined = coinbase(&[(PRICE, OP_TRUE.to_vec())]);
+        let pays = spending(&mined, &[(PRICE, OP_TRUE.to_vec())]);
+        let (in_order, root) = beef_written(&[Entry::Proven(&mined), Entry::Raw(&pays)]);
+        let (child_first, _) = beef_written(&[Entry::Raw(&pays), Entry::Proven(&mined)]);
+        for bytes in [
+            in_order.clone(),
+            atomic(&pays, &in_order),
+            atomic(&pays, &child_first),
+            child_first,
+        ] {
+            let headers = StubHeaders::answering(HEIGHT, Ok(root.clone()));
+            for verdict in every_full_door(&bytes, &headers).await {
+                assert!(
+                    matches!(
+                        &verdict,
+                        PaymentVerdict::Unverifiable(
+                            reason @ UnverifiableReason::MiningContextUnavailable {
+                                check: MiningCheck::CoinbaseMaturity,
+                                ..
+                            }
+                        ) if reason.is_server_side()
+                    ),
+                    "{verdict:?}"
+                );
+            }
+            assert!(headers.asked.lock().unwrap().is_empty());
+        }
+    }
+
     // ---- the source ----
 
     /// A source that hands out `chunk` bytes at a time, then fails or ends.

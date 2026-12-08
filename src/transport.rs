@@ -167,7 +167,9 @@ pub fn build_request_payload(
 /// Signable headers:
 /// - `x-bsv-*` (excluding `x-bsv-auth-*` which are protocol headers)
 /// - `authorization`
-/// - `content-type` (media type only, parameters stripped)
+/// - `content-type`: the media type alone, parameters stripped, except
+///   `multipart/form-data` (in any case), whose value is signed whole,
+///   boundary included, as the reference's clients sign it
 pub fn filter_signable_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     let mut result = Vec::new();
     for (key, value) in headers {
@@ -177,9 +179,16 @@ pub fn filter_signable_headers(headers: &[(String, String)]) -> Vec<(String, Str
         {
             result.push((lower, value.clone()));
         } else if lower == "content-type" {
-            // Strip parameters (e.g., "; charset=utf-8"), keep only media type
-            let media_type = value.split(';').next().unwrap_or(value).trim().to_string();
-            result.push((lower, media_type));
+            // The media type alone (e.g. "; charset=utf-8" dropped), except
+            // `multipart/form-data`, signed whole with its boundary, as the
+            // reference's clients sign it.
+            let media_type = value.split(';').next().unwrap_or(value).trim();
+            let signed = if media_type.eq_ignore_ascii_case("multipart/form-data") {
+                value.clone()
+            } else {
+                media_type.to_string()
+            };
+            result.push((lower, signed));
         }
     }
     result
@@ -234,6 +243,32 @@ mod tests {
         assert_eq!(result[1].0, "authorization");
         assert_eq!(result[2].0, "content-type");
         assert_eq!(result[2].1, "application/json"); // params stripped
+    }
+
+    #[test]
+    fn a_multipart_content_type_is_signed_whole_and_another_by_its_media_type() {
+        let signed = |value: &str| {
+            filter_signable_headers(&[("Content-Type".to_string(), value.to_string())]).remove(0)
+        };
+        for whole in [
+            "multipart/form-data; boundary=XyZb0undary",
+            "Multipart/Form-Data ; boundary=\"a b\"",
+        ] {
+            assert_eq!(
+                signed(whole),
+                ("content-type".to_string(), whole.to_string())
+            );
+        }
+        for (value, media_type) in [
+            ("application/json; charset=utf-8", "application/json"),
+            ("text/plain", "text/plain"),
+            ("application/octet-stream ;x=1", "application/octet-stream"),
+        ] {
+            assert_eq!(
+                signed(value),
+                ("content-type".to_string(), media_type.to_string())
+            );
+        }
     }
 
     #[test]
