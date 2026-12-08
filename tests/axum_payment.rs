@@ -1452,3 +1452,71 @@ async fn with_no_prefix_a_last_transaction_also_written_before_it_is_400_err_sub
     );
     assert_eq!(app.served.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn a_spend_past_the_memory_budget_is_not_judged_422() {
+    // The payment spends a proven parent whose lock doubles one element 25
+    // times (2^25 bytes, past 32,000,000 bytes a stack): declined before
+    // the allocation, a bound of this host and no verdict on the payment.
+    let prefix = prefix();
+    let pays = payer_script(SENDER_KEY, &prefix);
+    let mut lock = vec![0x51];
+    for _ in 0..25 {
+        lock.extend_from_slice(&[0x76, 0x7e]);
+    }
+    lock.extend_from_slice(&[0x75, 0x51]);
+    let parent = raw_spend(&[([0xAA; 32], 0)], &[(PRICE, &lock)]);
+    let parent_id = sha256d(&parent);
+    let payment = raw_spend(&[(parent_id, 0)], &[(PRICE, &pays)]);
+    let beef = written(&[(&parent, true), (&payment, false)]);
+    let app = app(headers_answering_root(&display(&parent_id)));
+    let (status, _, body) = send(
+        &app,
+        Some(&identity(SENDER_KEY)),
+        Some(payment_header(&prefix, &beef)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "ERR_PAYMENT_NOT_JUDGED");
+    assert_eq!(body["status"], "error");
+    let description = body["description"].as_str().unwrap();
+    assert!(description.contains("not judged"), "{description}");
+    assert!(
+        description.contains("no verdict on the payment"),
+        "{description}"
+    );
+    assert_eq!(app.served.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_suffix_past_the_wallets_key_id_bound_is_the_payers_400() {
+    // The key id is "<prefix> <suffix>", at most 800 bytes: with this
+    // server's 64-character prefix a suffix of 736 characters passes it,
+    // and the wallet's refusal of the payer's value is the payer's 400.
+    let prefix = prefix();
+    assert_eq!(prefix.len(), 64);
+    let (beef, root) = proven_beef(PRICE, &[0x51]);
+    for (suffix_len, refused) in [(735, false), (736, true), (2_000, true)] {
+        let app = app(headers_answering_root(&root));
+        let header = json!({
+            "derivationPrefix": prefix,
+            "derivationSuffix": "s".repeat(suffix_len),
+            "transaction": B64.encode(&beef),
+        })
+        .to_string();
+        let (status, _, body) = send(&app, Some(&identity(SENDER_KEY)), Some(header)).await;
+        if refused {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{suffix_len}: {body}");
+            assert_eq!(body["code"], "ERR_INVALID_PAYMENT");
+            let description = body["description"].as_str().unwrap();
+            assert!(
+                description.starts_with("key derivation failed"),
+                "{description}"
+            );
+        } else {
+            // Derived and judged: the output pays another script.
+            assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{suffix_len}: {body}");
+        }
+        assert_eq!(app.served.load(Ordering::SeqCst), 0);
+    }
+}

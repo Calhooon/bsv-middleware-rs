@@ -91,11 +91,12 @@ pub const BRC29_PROTOCOL_NAME: &str = "3241645161d8";
 const CHUNK: usize = 16 * 1024;
 
 /// The memory budget of each input's script run in the payment door, in
-/// bytes per stack: 32,000,000. A spend whose stacks, or one step's working
-/// memory, would pass it is declined before the allocation:
-/// `Unverifiable(SpendRefused)` with `SpendRefusal::Resource`, no verdict on
-/// the script.
-const SCRIPT_MEMORY_LIMIT: usize = 32_000_000;
+/// bytes per stack: bsv-rs's `script::LEGACY_DEFAULT_MEMORY_LIMIT`,
+/// 32,000,000. A spend whose stacks, or one step's working memory, would
+/// pass it is declined before the allocation: `Unverifiable(SpendRefused)`
+/// with `SpendRefusal::Resource`, a decline
+/// ([`UnverifiableReason::is_decline`]), no verdict on the script.
+const SCRIPT_MEMORY_LIMIT: usize = bsv_rs::script::LEGACY_DEFAULT_MEMORY_LIMIT;
 
 /// The most a door reads of a payment's bytes unless the host names another
 /// figure: 614,400 bytes (600 KiB). A larger payment is
@@ -284,6 +285,21 @@ impl UnverifiableReason {
         matches!(self, Self::SizeNotJudged { .. })
     }
 
+    /// True when the payment was not judged at a bound of this host, by type:
+    /// [`SizeNotJudged`](Self::SizeNotJudged), and a
+    /// [`SpendRefused`](Self::SpendRefused) whose `why` bsv-rs reads as a
+    /// decline (`SpendRefusal::is_decline`: a resource bound such as the
+    /// script memory budget, or the reader's `NotJudged`). No verdict on the
+    /// payment; the Axum gate answers a declined spend 422
+    /// `ERR_PAYMENT_NOT_JUDGED`.
+    pub fn is_decline(&self) -> bool {
+        match self {
+            Self::SizeNotJudged { .. } => true,
+            Self::SpendRefused { why, .. } => why.is_decline(),
+            _ => false,
+        }
+    }
+
     fn invalid(refusal: Refusal) -> Self {
         Self::InvalidBeef {
             offset: refusal.offset,
@@ -345,7 +361,15 @@ impl std::fmt::Display for UnverifiableReason {
                 if let Some(input) = input {
                     write!(f, "input {} ", input)?;
                 }
-                write!(f, "does not spend: {:?}", why)
+                if why.is_decline() {
+                    write!(
+                        f,
+                        "is not judged: {:?}: a bound of this host, not a rule of the chain, and no verdict on the payment",
+                        why
+                    )
+                } else {
+                    write!(f, "does not spend: {:?}", why)
+                }
             }
             Self::MalformedTransaction(e) => write!(f, "transaction is malformed: {}", e),
             Self::NoTransaction => write!(f, "BEEF carries no raw transaction"),
@@ -1455,6 +1479,30 @@ mod tests {
     }
 
     // ---- the header service and the merkle roots ----
+
+    #[test]
+    fn a_key_id_past_the_wallets_bound_is_the_payers_key_derivation() {
+        // The key id is "<prefix> <suffix>"; past 800 bytes the wallet
+        // refuses the payer's value, answered as a derivation failure.
+        let sender = wallet(SENDER_KEY).identity_key().to_hex();
+        let prefix = "p".repeat(64);
+        assert!(
+            brc29_locking_script(&wallet(SERVER_KEY), &prefix, &"s".repeat(735), &sender).is_ok()
+        );
+        for suffix_len in [736, 5_000] {
+            let refused = brc29_locking_script(
+                &wallet(SERVER_KEY),
+                &prefix,
+                &"s".repeat(suffix_len),
+                &sender,
+            );
+            assert!(
+                matches!(&refused, Err(UnverifiableReason::KeyDerivation(text)) if text.contains("800")),
+                "{suffix_len}: {refused:?}"
+            );
+            assert!(!refused.unwrap_err().is_server_side());
+        }
+    }
 
     #[tokio::test]
     async fn no_header_service_is_refused_before_the_payment_is_read() {

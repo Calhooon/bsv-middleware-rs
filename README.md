@@ -79,8 +79,10 @@ default (`enableMultipart = false`), and answers a larger part 413 with
 `:268-273`); the status here matches, the code differs on purpose (not
 judged is not malformed), and the default here is lower.
 Underpaid and wrong-script payments get a 402 with a fresh challenge, a
-server-side `Unverifiable` gets 503, `NoHeaderService` gets 500, and other
-refusals get 400. A payment BEEF with no Atomic prefix is judged by the
+server-side `Unverifiable` gets 503, a spend declined at a bound of this
+host (`UnverifiableReason::is_decline`, the script memory budget) gets 422
+`ERR_PAYMENT_NOT_JUDGED`, `NoHeaderService` gets 500, and other refusals get
+400. A payment BEEF with no Atomic prefix is judged by the
 transaction written last, which no unproven entry of the BEEF may spend:
 when one does, the door's own answer is 400 `ERR_SUBJECT_NOT_LAST`
 (`description`, `last`, `spentBy`; `UnverifiableReason::SubjectNotLast`):

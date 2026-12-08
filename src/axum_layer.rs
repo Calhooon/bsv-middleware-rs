@@ -21,7 +21,9 @@
 //! in [`require_payment`]; there the gate departs from the reference, which
 //! answers every refusal 400 (`index.ts:318-327`): a payment that pays the
 //! wrong key or too little is answered 402 with a fresh challenge, so the
-//! client can pay again.
+//! client can pay again; a spend declined at a bound of this host
+//! ([`UnverifiableReason::is_decline`]) is 422 `ERR_PAYMENT_NOT_JUDGED`, no
+//! verdict on the payment.
 //!
 //! A payment BEEF with no Atomic prefix is judged by the transaction written
 //! last, which no unproven entry of the BEEF may spend. When one does, the
@@ -491,6 +493,15 @@ pub async fn require_payment(
                 })),
             )
                 .into_response()
+        }
+        // Not judged at a bound of this host (a declined spend, read by
+        // type): no verdict on the payment, and not the payer's fault.
+        PaymentVerdict::Unverifiable(reason) if reason.is_decline() => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ERR_PAYMENT_NOT_JUDGED",
+                &description,
+            )
         }
         PaymentVerdict::Unverifiable(reason) if reason.is_server_side() => {
             return error(
