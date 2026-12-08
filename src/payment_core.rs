@@ -1504,6 +1504,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_sender_key_in_a_lenient_form_derives_the_compressed_keys_script() {
+        // bsv-rs 0.9 reads the reference's lenient key forms: the
+        // uncompressed key and its hybrid spelling name the same point.
+        let key = wallet(SENDER_KEY).identity_key();
+        let uncompressed = key.to_hex_uncompressed();
+        let parity = if key.to_compressed()[0] == 0x03 {
+            "07"
+        } else {
+            "06"
+        };
+        let hybrid = format!("{parity}{}", &uncompressed[2..]);
+        let expected = server_script();
+        for form in [uncompressed.clone(), hybrid] {
+            assert_eq!(
+                brc29_locking_script(&wallet(SERVER_KEY), PREFIX, SUFFIX, &form).unwrap(),
+                expected,
+                "{form}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn no_header_service_is_refused_before_the_payment_is_read() {
         let script = server_script();
