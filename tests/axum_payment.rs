@@ -247,7 +247,13 @@ fn header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
 
 /// The reference's answer to a presented payment it refuses: the status and
 /// code, the body's `status`, and no challenge (a client pays on a 402).
-fn assert_refused(status: StatusCode, response: &Response, body: &Value, want: StatusCode, code: &str) {
+fn assert_refused(
+    status: StatusCode,
+    response: &Response,
+    body: &Value,
+    want: StatusCode,
+    code: &str,
+) {
     assert_eq!(status, want, "{body}");
     assert_eq!(body["status"], "error");
     assert_eq!(body["code"], code, "{body}");
@@ -350,7 +356,13 @@ async fn a_prefix_paid_with_a_second_transaction_is_refused_and_the_wallet_calle
     for tx in [&t2, &t1] {
         let (status, response, body) =
             send(&app, Some(&sender), Some(payment_header(&prefix, tx))).await;
-        assert_refused(status, &response, &body, StatusCode::CONFLICT, "ERR_PAYMENT_REPLAYED");
+        assert_refused(
+            status,
+            &response,
+            &body,
+            StatusCode::CONFLICT,
+            "ERR_PAYMENT_REPLAYED",
+        );
     }
     assert_eq!(app.served.load(Ordering::SeqCst), 1);
 }
@@ -368,7 +380,13 @@ async fn a_prefix_the_gate_never_issued_or_past_its_window_is_refused() {
         Some(payment_header(&unrecorded, &beef)),
     )
     .await;
-    assert_refused(status, &response, &body, StatusCode::CONFLICT, "ERR_PAYMENT_REPLAYED");
+    assert_refused(
+        status,
+        &response,
+        &body,
+        StatusCode::CONFLICT,
+        "ERR_PAYMENT_REPLAYED",
+    );
     // A window of zero seconds: recorded, and expired by the time it is paid.
     let store = Arc::new(MemoryPaymentStorage::default());
     let gate = Arc::new(
@@ -389,7 +407,13 @@ async fn a_prefix_the_gate_never_issued_or_past_its_window_is_refused() {
         Some(payment_header(&unrecorded, &beef)),
     )
     .await;
-    assert_refused(status, &response, &body, StatusCode::CONFLICT, "ERR_PAYMENT_REPLAYED");
+    assert_refused(
+        status,
+        &response,
+        &body,
+        StatusCode::CONFLICT,
+        "ERR_PAYMENT_REPLAYED",
+    );
     assert_eq!(app.served.load(Ordering::SeqCst), 0);
 }
 
@@ -404,7 +428,13 @@ async fn underpaid_is_400_err_invalid_payment_with_no_challenge() {
         Some(payment_header(&prefix, &beef)),
     )
     .await;
-    assert_refused(status, &response, &body, StatusCode::BAD_REQUEST, "ERR_INVALID_PAYMENT");
+    assert_refused(
+        status,
+        &response,
+        &body,
+        StatusCode::BAD_REQUEST,
+        "ERR_INVALID_PAYMENT",
+    );
     assert_eq!(app.served.load(Ordering::SeqCst), 0);
 }
 
@@ -419,7 +449,13 @@ async fn wrong_script_is_400_err_invalid_payment_with_no_challenge() {
         Some(payment_header(&prefix, &beef)),
     )
     .await;
-    assert_refused(status, &response, &body, StatusCode::BAD_REQUEST, "ERR_INVALID_PAYMENT");
+    assert_refused(
+        status,
+        &response,
+        &body,
+        StatusCode::BAD_REQUEST,
+        "ERR_INVALID_PAYMENT",
+    );
     assert_eq!(app.served.load(Ordering::SeqCst), 0);
 }
 
@@ -435,7 +471,13 @@ async fn the_session_identity_feeds_the_derivation() {
         Some(payment_header(&prefix, &beef)),
     )
     .await;
-    assert_refused(status, &response, &body, StatusCode::BAD_REQUEST, "ERR_INVALID_PAYMENT");
+    assert_refused(
+        status,
+        &response,
+        &body,
+        StatusCode::BAD_REQUEST,
+        "ERR_INVALID_PAYMENT",
+    );
     assert_eq!(app.served.load(Ordering::SeqCst), 0);
 }
 
@@ -724,7 +766,13 @@ async fn an_underpaying_body_is_400_err_invalid_payment_with_no_challenge() {
         in_pieces(&beef, 11),
     )
     .await;
-    assert_refused(status, &response, &body, StatusCode::BAD_REQUEST, "ERR_INVALID_PAYMENT");
+    assert_refused(
+        status,
+        &response,
+        &body,
+        StatusCode::BAD_REQUEST,
+        "ERR_INVALID_PAYMENT",
+    );
     assert_eq!(app.served.load(Ordering::SeqCst), 0);
 }
 
@@ -1348,7 +1396,13 @@ async fn each_shape_is_served_once_and_refused_when_paid_again() {
         for tx in [&t2, &t1] {
             let (status, response, body) =
                 send(&app, Some(&sender), Some(payment_header(&prefix, tx))).await;
-            assert_refused(status, &response, &body, StatusCode::CONFLICT, "ERR_PAYMENT_REPLAYED");
+            assert_refused(
+                status,
+                &response,
+                &body,
+                StatusCode::CONFLICT,
+                "ERR_PAYMENT_REPLAYED",
+            );
         }
         assert_eq!(app.served.load(Ordering::SeqCst), 1, "{shape}");
     }
@@ -1589,7 +1643,10 @@ async fn a_spend_past_the_memory_budget_is_not_judged_422() {
     let parent = raw_spend(&[([0xAA; 32], 0)], &[(PRICE, &lock)]);
     let parent_id = sha256d(&parent);
     let payment = raw_spend(&[(parent_id, 0)], &[(PRICE, &pays)]);
-    let beef = atomic(&sha256d(&payment), &written(&[(&parent, true), (&payment, false)]));
+    let beef = atomic(
+        &sha256d(&payment),
+        &written(&[(&parent, true), (&payment, false)]),
+    );
     let app = app(headers_answering_root(&display(&parent_id)));
     let (status, _, body) = send(
         &app,

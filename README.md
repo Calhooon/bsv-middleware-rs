@@ -79,32 +79,49 @@ default (`enableMultipart = false`), and answers a larger part 413 with
 `packages/middleware/payment-express-middleware/src/index.ts:366`, `:368`,
 `:268-273`); the status here matches, the code differs on purpose (not
 judged is not malformed), and the default here is lower.
-Underpaid and wrong-script payments get a 402 with a fresh challenge, a
-server-side `Unverifiable` gets 503, a spend declined at a bound of this
-host (`UnverifiableReason::is_decline`, the script memory budget) gets 422
-`ERR_PAYMENT_NOT_JUDGED`, `NoHeaderService` gets 500, and other refusals get
-400. A payment BEEF with no Atomic prefix is judged by the
-transaction written last, which no unproven entry of the BEEF may spend:
-when one does, the door's own answer is 400 `ERR_SUBJECT_NOT_LAST`
-(`description`, `last`, `spentBy`; `UnverifiableReason::SubjectNotLast`):
-"This door judges the transaction written last: write the payment last. The
-transaction written last is {last}; {spentBy}, written before it, spends
-it."; when the reader cannot tell (the transaction written last is also
-written before it), 400 `ERR_SUBJECT_NOT_DETERMINED` (`description`, `last`,
-`reason`; `UnverifiableReason::SubjectNotDetermined`). The full check
-(`verify_payment`, `verify_payment_async`) asks the reader once the BEEF is
-read whole and keeps nothing of its own to learn it. The gate does not
-internalize the payment: the handler receives `VerifiedPayment` and
-internalizes it with its wallet.
+The gate takes a payment only as Atomic BEEF (BRC-95), the form a BRC-100
+wallet's `createAction` returns: a transaction with no Atomic prefix is
+answered 400 `ERR_INVALID_PAYMENT` with a description of what to send, before
+the prefix is spent and before the handler. The payment is re-formed as the
+reference re-forms it, the declared transaction with its own dependency
+closure alone; those bytes are judged and passed to the handler in
+`VerifiedPayment::transaction`.
+
+The gate's statuses and codes are the reference payment middleware's
+(ts-stack@57c5f13 `packages/middleware/payment-express-middleware/src/index.ts`)
+for every situation the reference answers, and a payment the client presented
+is never answered with a 402 (a client pays on a 402): a payment that pays too
+little or another key is 400 `ERR_INVALID_PAYMENT`; a header that does not
+parse, or whose transaction is not base64, is 400 `ERR_MALFORMED_PAYMENT`; a
+payment under a prefix already spent or expired is 409
+`ERR_PAYMENT_REPLAYED`; every 503 `ERR_PAYMENT_UNAVAILABLE` carries
+`retryable: true` and `Retry-After: 5`. A spend declined at a bound of this
+host (`UnverifiableReason::is_decline`) is 422 `ERR_PAYMENT_NOT_JUDGED`,
+`NoHeaderService` is 500. The answers the reference has none for are listed
+in [docs/REFERENCE-DIFFERENCES.md](docs/REFERENCE-DIFFERENCES.md). The gate
+does not internalize the payment: the handler receives `VerifiedPayment` and
+internalizes it with its wallet (a wallet that does not newly accept it is
+the reference's 409 `ERR_PAYMENT_REPLAYED`, one that refuses it 400
+`ERR_PAYMENT_FAILED`).
+
+The full check (`verify_payment`, `verify_payment_async`), called directly,
+judges a BEEF with no Atomic prefix by the transaction written last, which no
+unproven entry of the BEEF may spend (`UnverifiableReason::SubjectNotLast`,
+`SubjectNotDetermined`); it asks the reader once the BEEF is read whole and
+keeps nothing of its own to learn it. The output-only check judges the
+transaction written last of such a BEEF and holds no rule about its other
+entries.
 
 BRC-105 says each `derivationPrefix` can only be used once, so the gate
 records every prefix it issues in a `PaymentStorage` for the store's TTL
 (`PaymentGate::with_prefix_store`; by default `MemoryPaymentStorage` and one
 hour) and consumes it when a payment under it is verified; a second payment
-under the same prefix, whatever its transaction, is refused 402
-`ERR_INVALID_DERIVATION_PREFIX` with a fresh challenge before the handler or
-its wallet is called, where the reference TypeScript middleware keys replay by
-the txid and takes it as a new payment (the divergence).
+under the same prefix, whatever its transaction, is refused 409
+`ERR_PAYMENT_REPLAYED` before the handler or its wallet is called. The
+reference keys replay by the txid alone.
+
+`tools/reference-client/` drives the example server with the reference's own
+client (`@bsv/sdk` `AuthFetch`); CI runs it.
 
 The derivation prefix a 402 issues is the 48-byte nonce of the reference's
 shape: 16 random bytes and the whole 32-byte HMAC of them under the protocol
