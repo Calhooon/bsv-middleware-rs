@@ -585,7 +585,6 @@ pub async fn verify_payment_async<S: AsyncByteSource>(
             other => std::io::Error::other(other.to_string()),
         })?;
     let last_entry = reader.last_entry_spend();
-    drop(source);
     tap.conclude(verdict, last_entry, headers).await
 }
 
