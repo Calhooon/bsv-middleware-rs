@@ -6,7 +6,7 @@ the crate supplies protocol verification.
 
 This tree is **0.7.0** (`Cargo.toml` says 0.7.0); each release is the tag
 `v<version>`, published on crates.io as the same version. It depends on
-**bsv-rs 0.9** by caret, and the re-exported bsv-rs types come from that
+**bsv-rs 0.9** (0.9.3 or later) by caret, and the re-exported bsv-rs types come from that
 line, so a consumer moves bsv-rs and this crate together.
 [CHANGELOG.md](CHANGELOG.md) records each release; the repository's Releases
 page carries one Release per tag.

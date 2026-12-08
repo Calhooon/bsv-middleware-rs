@@ -2,7 +2,7 @@
 
 ## [0.7.0] - 2026-12-05
 
-- Builds on bsv-rs 0.9 (`bsv-rs = "0.9"` by caret; 0.9.1 resolves; the features unchanged: `auth`, `wallet`, `transaction`).
+- Builds on bsv-rs 0.9.3 and later 0.9 releases (`bsv-rs = "0.9.3"` by caret; 0.9.3 resolves; the features unchanged: `auth`, `wallet`, `transaction`).
 - Breaking by the dependency: the re-exported bsv-rs types (`Kind`, `Reason`, `AsyncByteSource`, `MiningCheck`, `SpendRefusal`) and `From<bsv_rs::Error>` now come from bsv-rs 0.9; a consumer moves bsv-rs and this crate together. `Kind`, `Reason`, `MiningCheck` and `SpendRefusal` are `#[non_exhaustive]` there: a match on one ends in a wildcard arm. No public item of this crate is added, removed or changed in signature.
 - The payment door (`verify_payment`, `verify_payment_async`, and the Axum gate through them) runs each input's script under a memory budget of 32,000,000 bytes per stack, one step's working memory included. A spend that would pass it is `Unverifiable(SpendRefused)` with `SpendRefusal::Resource`, declined before the allocation, no verdict on the script.
 - The reader's `NotJudged` verdict, a local decline of the reader, is `Unverifiable(SpendRefused)` with `SpendRefusal::NotJudged`; this crate sets no work budget and no chain parameters, so its doors do not meet it. A reader verdict this crate does not read is an `Err` of `verify_payment` and `verify_payment_async`, never an acceptance.
