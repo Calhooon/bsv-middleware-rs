@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.7.0] - 2026-12-05
+## [0.7.0] - 2026-12-09
 
 - Builds on bsv-rs 0.9.5 and later 0.9 releases (`bsv-rs = "0.9.5"` by caret; 0.9.5 resolves; the features unchanged: `auth`, `wallet`, `transaction`).
 - Breaking by the dependency: the re-exported bsv-rs types (`Kind`, `Reason`, `AsyncByteSource`, `MiningCheck`, `SpendRefusal`) and `From<bsv_rs::Error>` now come from bsv-rs 0.9; a consumer moves bsv-rs and this crate together. `Kind`, `Reason`, `MiningCheck` and `SpendRefusal` are `#[non_exhaustive]` there: a match on one ends in a wildcard arm. Added by this crate: `HeaderService::mining_tip` (a provided method), `UnverifiableReason::MiningTipNotNamed`, the re-export of bsv-rs's `ChainTip`, `PaymentStorage::spend_derivation_prefix` (a provided method) and `PrefixSpend`, and in `axum_layer` `PaymentLogLine`, `VerifiedPayment::txid`, `VerifiedPayment::wallet_error_response` and `VerifiedPayment::not_newly_accepted_response`; no public item is removed. Changed in signature: the BRC-104 helpers `transport::filter_signable_headers`, `transport::build_request_payload`, `HttpRequestData::to_payload` and `HttpResponseData::to_payload` return `bsv_rs::Result` (below).
