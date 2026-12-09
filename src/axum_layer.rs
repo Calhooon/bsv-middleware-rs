@@ -16,15 +16,17 @@
 //! packages/middleware/payment-express-middleware/src/index.ts`): no auth is
 //! 500 `ERR_SERVER_MISCONFIGURED` (`:398-406`); no `x-bsv-payment` header is
 //! 402 `ERR_PAYMENT_REQUIRED` with a challenge (`:195-209`); a header that
-//! does not parse, or whose transaction is not base64, is 400
-//! `ERR_MALFORMED_PAYMENT` (`:447-456`); a prefix this server did not issue
-//! is 400 `ERR_INVALID_DERIVATION_PREFIX` (`:469-477`); a transaction that is
-//! not Atomic BEEF, or that pays too little, is 400 `ERR_INVALID_PAYMENT`
-//! (`:479-487`); a payment presented again under a spent prefix is 409
-//! `ERR_PAYMENT_REPLAYED` (`:333-336`); a challenge that cannot be made, or
-//! a store that cannot be read, is 503 `ERR_PAYMENT_UNAVAILABLE` (`:212`,
-//! `:323-331`). A payment the client presented is never answered with a
-//! fresh 402: a client pays on a 402, and its payment is already sent.
+//! does not parse, or whose prefix, suffix or transaction is not canonical
+//! base64, is 400 `ERR_MALFORMED_PAYMENT`, "The X-BSV-Payment header is
+//! malformed." (`:47-60`, `:88-96`, `:447-456`); a prefix this server did
+//! not issue is 400 `ERR_INVALID_DERIVATION_PREFIX` (`:469-477`); a
+//! transaction that is not Atomic BEEF, or that pays too little, is 400
+//! `ERR_INVALID_PAYMENT` (`:479-487`); the same payment presented again is
+//! 409 `ERR_PAYMENT_REPLAYED`, "This payment was already used." (`:333-336`);
+//! a challenge that cannot be made, or a store that cannot be read, is 503
+//! `ERR_PAYMENT_UNAVAILABLE` (`:212`, `:323-331`). A payment the client
+//! presented is never answered with a fresh 402: a client pays on a 402, and
+//! its payment is already sent.
 //!
 //! Every 503 of the gate means "retry the same request": its body carries
 //! `retryable: true` and the response `Retry-After: 5`
@@ -32,10 +34,12 @@
 //!
 //! Answers the reference has none for are this crate's own, listed in
 //! `docs/REFERENCE-DIFFERENCES.md`: a payment that pays the wrong key or
-//! fails its checks is 400 `ERR_INVALID_PAYMENT`; a spend declined at a
-//! bound of this host ([`UnverifiableReason::is_decline`]) is 422
+//! fails its checks is 400 `ERR_INVALID_PAYMENT`; another transaction under
+//! a spent prefix is 400 `ERR_INVALID_DERIVATION_PREFIX`; a spend declined at
+//! a bound of this host ([`UnverifiableReason::is_decline`]) is 422
 //! `ERR_PAYMENT_NOT_JUDGED`, no verdict on the payment; a header service
-//! that cannot answer is 503 `ERR_PAYMENT_UNAVAILABLE`, retryable.
+//! that cannot answer is 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, retryable;
+//! no header service is 500 `ERR_PAYMENT_INTERNAL`.
 //!
 //! # Atomic BEEF only
 //!
@@ -54,7 +58,18 @@
 //!
 //! The gate does not internalize the payment: the handler receives
 //! [`VerifiedPayment`] (the transaction, the remittance and the amount read)
-//! and internalizes it with its wallet. Before it is judged, the payment is
+//! and internalizes it with its wallet. It answers its wallet's outcome with
+//! the reference's statuses and codes through two answers of
+//! [`VerifiedPayment`]: [`VerifiedPayment::not_newly_accepted_response`] (409
+//! `ERR_PAYMENT_REPLAYED`, naming `txid`, `derivationPrefix`,
+//! `derivationSuffix` and `senderIdentityKey`) for a result that is not
+//! newly accepted (`accepted` not `true`, or `isMerge` present and not
+//! `false`), and [`VerifiedPayment::wallet_error_response`] (400
+//! `ERR_PAYMENT_FAILED`, this crate's fixed sentence) for a call that ends in
+//! an error. Each carries one [`PaymentLogLine`] in its extensions for the
+//! host's log (`payment.wallet_rejected` with the four; `payment.wallet_error`
+//! with the wallet's text, which the body never carries), and no
+//! `x-bsv-payment-satoshis-paid`. Before it is judged, the payment is
 //! re-formed as the reference re-forms it for its wallet (`index.ts:114-118`):
 //! the declared payment with its own dependency closure alone, as Atomic
 //! BEEF; an entry of the BEEF sent that the payment does not depend on is
@@ -66,14 +81,18 @@
 //! BRC-105: "each `derivationPrefix` can only be used once" (`[SRC]
 //! BRCs@ed1b015 payments/0105.md:254-255`). The gate records every prefix it
 //! issues in its [`PaymentStorage`] for the store's TTL (the prefix's window)
-//! and consumes it when a payment under it is verified, before the handler
-//! runs. A second payment under the same prefix, whatever its transaction,
-//! is refused 409 `ERR_PAYMENT_REPLAYED`, the reference's answer to a
-//! payment presented again (`index.ts:333-336`), and never reaches the
-//! handler or its wallet; so is a prefix past its window or one the store
-//! never recorded. The reference checks the prefix by its HMAC alone and
-//! keys replay on the txid, so it takes a reused prefix with a new
-//! transaction as a new payment; this gate does not.
+//! and spends it for the payment's txid when a payment under it is
+//! verified, before the handler runs
+//! ([`PaymentStorage::spend_derivation_prefix`]). The same payment presented
+//! again is refused 409 `ERR_PAYMENT_REPLAYED`, the reference's answer
+//! (`index.ts:333-336`); another transaction under a spent prefix is 400
+//! `ERR_INVALID_DERIVATION_PREFIX` (this payment was not taken: ask for a
+//! new challenge); a prefix past its window, one the store never recorded,
+//! or a spent prefix at a store that keeps no transaction per prefix is 409
+//! `ERR_PAYMENT_REPLAYED`. None reaches the handler or its wallet. The
+//! reference checks the prefix by its HMAC alone and keys replay on the
+//! txid, so it takes a reused prefix with a new transaction as a new
+//! payment; this gate does not.
 //!
 //! # The body transport, and the most the gate reads of a payment
 //!
@@ -162,7 +181,7 @@ use serde_json::json;
 use crate::error::Result as StoreResult;
 use crate::payment::{
     build_402_headers, create_derivation_prefix, payment_headers, verify_derivation_prefix,
-    PaymentStorage,
+    PaymentStorage, PrefixSpend,
 };
 use crate::payment_core::{
     brc29_locking_script, read_at_most, verify_payment, AsyncByteSource, HeaderService,
@@ -277,6 +296,8 @@ impl PaymentGate {
 #[derive(Default)]
 pub struct MemoryPaymentStorage {
     prefixes: Mutex<HashMap<String, Instant>>,
+    /// Each spent prefix: the transaction that spent it and its window's end.
+    spent: Mutex<HashMap<String, (String, Instant)>>,
     payments: Mutex<HashMap<(String, u32), StoredPayment>>,
 }
 
@@ -327,6 +348,31 @@ impl PaymentStorage for MemoryPaymentStorage {
             .remove(derivation_prefix)
             .is_some_and(|expires| expires > Instant::now()))
     }
+
+    /// Spends the prefix for `txid` and keeps that transaction for the rest
+    /// of the prefix's window, so a spent prefix is told apart: the same
+    /// transaction, or another.
+    async fn spend_derivation_prefix(
+        &self,
+        derivation_prefix: &str,
+        txid: &str,
+    ) -> StoreResult<PrefixSpend> {
+        let now = Instant::now();
+        let mut prefixes = self.prefixes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spent = self.spent.lock().unwrap_or_else(|e| e.into_inner());
+        spent.retain(|_, (_, expires)| *expires > now);
+        if let Some(expires) = prefixes.remove(derivation_prefix) {
+            if expires > now {
+                spent.insert(derivation_prefix.to_string(), (txid.to_string(), expires));
+                return Ok(PrefixSpend::Spent);
+            }
+        }
+        Ok(match spent.get(derivation_prefix) {
+            Some((spent_by, _)) if spent_by == txid => PrefixSpend::SameTransaction,
+            Some(_) => PrefixSpend::OtherTransaction,
+            None => PrefixSpend::Refused,
+        })
+    }
 }
 
 /// A payment the gate verified, for the handler: extract it as an argument.
@@ -347,6 +393,75 @@ pub struct VerifiedPayment {
     pub derivation_suffix: String,
     /// The payer: the authenticated session's identity key.
     pub sender_identity_key: String,
+}
+
+/// One line for the host's log, carried in a response's extensions: the
+/// crate writes no log. The answers of [`VerifiedPayment`] for a payment its
+/// wallet did not take carry one; the gate puts no
+/// `x-bsv-payment-satoshis-paid` on a response that carries one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaymentLogLine(pub String);
+
+/// The description of a wallet call that ended in an error: the crate's own.
+const WALLET_ERROR: &str = "The payment could not be accepted. Nothing was served. Present this same payment again; if it is refused again, ask for a new challenge and pay with a new transaction. The payment already sent is the host's to settle or return.";
+
+/// The description of a payment the wallet did not take as new.
+const NOT_NEWLY_ACCEPTED: &str = "This payment was not newly accepted. Nothing was served for it and no new payment is asked for: the payment named here is the host's to settle or return by hand.";
+
+impl VerifiedPayment {
+    /// The payment's txid (display hex): the transaction its Atomic prefix
+    /// names.
+    pub fn txid(&self) -> String {
+        atomic_txid(&self.transaction)
+    }
+
+    /// The handler's answer when its wallet's `internalizeAction` ends in an
+    /// error: 400 `ERR_PAYMENT_FAILED` (the reference's status and code,
+    /// `index.ts:348-351`) with this crate's fixed sentence. The wallet's
+    /// text is never in the body: it is in the response's
+    /// [`PaymentLogLine`], `payment.wallet_error txid=<txid>
+    /// derivationPrefix=<prefix> error=<the wallet's text>`, for the host to
+    /// write.
+    pub fn wallet_error_response(&self, wallet_error: &dyn std::fmt::Display) -> Response {
+        let mut response = error(StatusCode::BAD_REQUEST, "ERR_PAYMENT_FAILED", WALLET_ERROR);
+        response.extensions_mut().insert(PaymentLogLine(format!(
+            "payment.wallet_error txid={} derivationPrefix={} error={wallet_error}",
+            self.txid(),
+            self.derivation_prefix
+        )));
+        response
+    }
+
+    /// The handler's answer when its wallet does not take the payment as new
+    /// (`accepted` not `true`, or `isMerge` present and not `false`): 409
+    /// `ERR_PAYMENT_REPLAYED` (the reference's, `index.ts:306-309`), its body
+    /// naming the payment's `txid`, `derivationPrefix` and
+    /// `derivationSuffix` and the payer's `senderIdentityKey`, and the
+    /// response's [`PaymentLogLine`] the same four: `payment.wallet_rejected
+    /// txid=<txid> derivationPrefix=<prefix> derivationSuffix=<suffix>
+    /// senderIdentityKey=<payer>`, for the host to settle the payment by
+    /// hand.
+    pub fn not_newly_accepted_response(&self) -> Response {
+        let txid = self.txid();
+        let mut response = (
+            StatusCode::CONFLICT,
+            axum::Json(json!({
+                "status": "error",
+                "code": "ERR_PAYMENT_REPLAYED",
+                "txid": txid,
+                "derivationPrefix": self.derivation_prefix,
+                "derivationSuffix": self.derivation_suffix,
+                "senderIdentityKey": self.sender_identity_key,
+                "description": NOT_NEWLY_ACCEPTED,
+            })),
+        )
+            .into_response();
+        response.extensions_mut().insert(PaymentLogLine(format!(
+            "payment.wallet_rejected txid={txid} derivationPrefix={} derivationSuffix={} senderIdentityKey={}",
+            self.derivation_prefix, self.derivation_suffix, self.sender_identity_key
+        )));
+        response
+    }
 }
 
 /// The gate: `axum::middleware::from_fn_with_state(gate, require_payment)`.
@@ -383,12 +498,15 @@ pub async fn require_payment(
         .ok()
         .and_then(|h| serde_json::from_str::<PaymentHeader>(h).ok())
     else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "ERR_MALFORMED_PAYMENT",
-            "The X-BSV-Payment header is malformed.",
-        );
+        return malformed();
     };
+    // The reference's `parsePaymentHeader` (`index.ts:88-96`): each member
+    // in canonical base64; the transaction's is read once its size is known.
+    if !is_canonical_base64(&payment.derivation_prefix)
+        || !is_canonical_base64(&payment.derivation_suffix)
+    {
+        return malformed();
+    }
     if !verify_derivation_prefix(&gate.wallet, &payment.derivation_prefix).unwrap_or(false) {
         return error(
             StatusCode::BAD_REQUEST,
@@ -420,7 +538,7 @@ pub async fn require_payment(
     let Some(headers) = gate.header_service.as_deref() else {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "ERR_SERVER_MISCONFIGURED",
+            "ERR_PAYMENT_INTERNAL",
             &PaymentVerdict::NoHeaderService.to_string(),
         );
     };
@@ -433,12 +551,11 @@ pub async fn require_payment(
             if size > budget {
                 return size_declined(Some(size as u64), budget);
             }
+            if !is_canonical_base64(encoded) {
+                return malformed();
+            }
             let Ok(transaction) = STANDARD.decode(encoded) else {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    "ERR_MALFORMED_PAYMENT",
-                    "The X-BSV-Payment header is malformed: its transaction is not base64.",
-                );
+                return malformed();
             };
             if !is_atomic(&transaction) {
                 return not_atomic();
@@ -486,7 +603,7 @@ pub async fn require_payment(
         PaymentVerdict::NoHeaderService => {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "ERR_SERVER_MISCONFIGURED",
+                "ERR_PAYMENT_INTERNAL",
                 &description,
             )
         }
@@ -541,21 +658,39 @@ pub async fn require_payment(
             )
         }
         PaymentVerdict::Unverifiable(reason) if reason.is_server_side() => {
-            return unavailable(&format!("{description} Retry the same payment."))
+            return retryable(
+                "ERR_HEADER_SERVICE_UNAVAILABLE",
+                &format!("{description} Retry the same payment."),
+            )
         }
         PaymentVerdict::Unverifiable(_) => {
             return error(StatusCode::BAD_REQUEST, "ERR_INVALID_PAYMENT", &description)
         }
     };
-    // BRC-105: the prefix pays once. Claimed before the handler, so a second
+    // BRC-105: the prefix pays once. Spent before the handler, so a second
     // payment under it never reaches the wallet.
+    let txid = atomic_txid(&transaction);
     match gate
         .prefixes
-        .consume_derivation_prefix(&payment.derivation_prefix)
+        .spend_derivation_prefix(&payment.derivation_prefix, &txid)
         .await
     {
-        Ok(true) => {}
-        Ok(false) => {
+        Ok(PrefixSpend::Spent) => {}
+        Ok(PrefixSpend::SameTransaction) => {
+            return error(
+                StatusCode::CONFLICT,
+                "ERR_PAYMENT_REPLAYED",
+                "This payment was already used.",
+            )
+        }
+        Ok(PrefixSpend::OtherTransaction) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "ERR_INVALID_DERIVATION_PREFIX",
+                "The derivation prefix was already used by another transaction (BRC-105: each prefix pays once). Nothing was internalized; request a fresh challenge.",
+            )
+        }
+        Ok(PrefixSpend::Refused) => {
             return error(
                 StatusCode::CONFLICT,
                 "ERR_PAYMENT_REPLAYED",
@@ -577,10 +712,14 @@ pub async fn require_payment(
         sender_identity_key: sender,
     });
     let mut response = next.run(request).await;
-    response.headers_mut().insert(
-        HeaderName::from_static(payment_headers::SATOSHIS_PAID),
-        HeaderValue::from(satoshis_paid),
-    );
+    // A handler's answer for a payment its wallet did not take carries its
+    // log line, and no paid header.
+    if response.extensions().get::<PaymentLogLine>().is_none() {
+        response.headers_mut().insert(
+            HeaderName::from_static(payment_headers::SATOSHIS_PAID),
+            HeaderValue::from(satoshis_paid),
+        );
+    }
     response
 }
 
@@ -693,11 +832,17 @@ fn unreadable_body() -> Response {
 /// 503 `ERR_PAYMENT_UNAVAILABLE` (`index.ts:212`, `:325-330`), meant to be
 /// retried: `retryable: true` in the body and `Retry-After`.
 fn unavailable(description: &str) -> Response {
+    retryable("ERR_PAYMENT_UNAVAILABLE", description)
+}
+
+/// A 503 of `code` meant to be retried: `retryable: true` in the body and
+/// `Retry-After`.
+fn retryable(code: &str, description: &str) -> Response {
     let mut response = (
         StatusCode::SERVICE_UNAVAILABLE,
         axum::Json(json!({
             "status": "error",
-            "code": "ERR_PAYMENT_UNAVAILABLE",
+            "code": code,
             "description": description,
             "retryable": true,
         })),
@@ -708,6 +853,49 @@ fn unavailable(description: &str) -> Response {
         HeaderValue::from(RETRY_AFTER_SECONDS),
     );
     response
+}
+
+/// 400 `ERR_MALFORMED_PAYMENT`, the reference's sentence (`index.ts:448`,
+/// `:454`).
+fn malformed() -> Response {
+    error(
+        StatusCode::BAD_REQUEST,
+        "ERR_MALFORMED_PAYMENT",
+        "The X-BSV-Payment header is malformed.",
+    )
+}
+
+/// The reference's `isCanonicalBase64` (`index.ts:47-60`): the standard
+/// alphabet, not empty, a length a multiple of four, at most two `=`, and
+/// no bits set past the last byte.
+fn is_canonical_base64(value: &str) -> bool {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = value.as_bytes();
+    let padding = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) || padding > 2 {
+        return false;
+    }
+    let data = &bytes[..bytes.len() - padding];
+    if !data.iter().all(|b| ALPHABET.contains(b)) {
+        return false;
+    }
+    let last = ALPHABET
+        .iter()
+        .position(|&b| Some(&b) == data.last())
+        .unwrap_or(0);
+    match padding {
+        0 => true,
+        1 => last & 3 == 0,
+        _ => last & 15 == 0,
+    }
+}
+
+/// The txid (display hex) an Atomic BEEF's prefix names: its bytes 4 to 36,
+/// in reverse.
+fn atomic_txid(atomic: &[u8]) -> String {
+    let mut txid = atomic.get(4..36).unwrap_or_default().to_vec();
+    txid.reverse();
+    hex::encode(txid)
 }
 
 /// The reference's error body (`index.ts:128-141`).

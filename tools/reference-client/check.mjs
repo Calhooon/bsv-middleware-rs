@@ -255,7 +255,7 @@ async function run () {
   expect('the prefix presented twice', again, 409, 'ERR_PAYMENT_REPLAYED', await json(again))
   const other = await payment(fundings[1], lockingScript, PRICE, true)
   const second = await send(other.bytes)
-  expect('a second transaction under a spent prefix', second, 409, 'ERR_PAYMENT_REPLAYED', await json(second))
+  expect('a second transaction under a spent prefix', second, 400, 'ERR_INVALID_DERIVATION_PREFIX', await json(second))
 
   // The reference client's own paid flow: a 402, its wallet's payment, the
   // paid retry.

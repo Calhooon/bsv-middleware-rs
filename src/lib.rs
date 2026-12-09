@@ -32,7 +32,7 @@ pub mod types;
 
 pub use auth::{sign_message, verify_message_signature, SessionStorage};
 pub use error::{AuthError, Result};
-pub use payment::{payment_headers, PaymentStorage};
+pub use payment::{payment_headers, PaymentStorage, PrefixSpend};
 pub use payment_core::{
     brc29_locking_script, header_service_url, verify_payment, verify_payment_async,
     verify_payment_output_only, verify_payment_output_only_async, AsyncByteSource, ChainTip,

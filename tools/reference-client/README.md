@@ -20,7 +20,7 @@ What it checks, each answer by its status and code:
 - the 402 and its headers (`x-bsv-payment-version`, `-satoshis-required`, `-derivation-prefix`, `-transports`);
 - a payment that is not Atomic BEEF: 400 `ERR_INVALID_PAYMENT`, its prefix kept;
 - the same payment as Atomic BEEF: 200 and `x-bsv-payment-satoshis-paid`;
-- the prefix presented twice, and a second transaction under it: 409 `ERR_PAYMENT_REPLAYED`;
+- the prefix presented twice: 409 `ERR_PAYMENT_REPLAYED`; a second transaction under it: 400 `ERR_INVALID_DERIVATION_PREFIX`;
 - the client's own paid flow: the 402, its wallet's payment, the paid retry, 200.
 
 Left out: anything that needs real coins. The payments spend transactions the

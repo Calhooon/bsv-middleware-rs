@@ -56,6 +56,49 @@ pub trait PaymentStorage: Send + Sync {
     /// Consumes a derivation prefix (returns true if it existed and was consumed).
     /// This prevents replay attacks — each prefix can only be used once.
     async fn consume_derivation_prefix(&self, derivation_prefix: &str) -> Result<bool>;
+
+    /// Spends a derivation prefix for the payment `txid` (display hex): the
+    /// Axum gate's call. [`PrefixSpend::Spent`] when the prefix was recorded,
+    /// is within its window and is now spent by this payment; a store that
+    /// keeps the transaction each prefix was spent by answers
+    /// [`PrefixSpend::SameTransaction`] or [`PrefixSpend::OtherTransaction`]
+    /// for a spent prefix, within its window.
+    ///
+    /// The provided method spends through
+    /// [`consume_derivation_prefix`](Self::consume_derivation_prefix) and
+    /// keeps no transaction: a prefix it cannot spend is
+    /// [`PrefixSpend::Refused`].
+    async fn spend_derivation_prefix(
+        &self,
+        derivation_prefix: &str,
+        txid: &str,
+    ) -> Result<PrefixSpend> {
+        let _ = txid;
+        Ok(
+            if self.consume_derivation_prefix(derivation_prefix).await? {
+                PrefixSpend::Spent
+            } else {
+                PrefixSpend::Refused
+            },
+        )
+    }
+}
+
+/// What [`PaymentStorage::spend_derivation_prefix`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixSpend {
+    /// Recorded, within its window, and now spent by this payment.
+    Spent,
+    /// Already spent by this same transaction. The Axum gate answers 409
+    /// `ERR_PAYMENT_REPLAYED`, "This payment was already used.".
+    SameTransaction,
+    /// Already spent by another transaction. The Axum gate answers 400
+    /// `ERR_INVALID_DERIVATION_PREFIX`: this payment was not taken, and its
+    /// payer asks for a new challenge.
+    OtherTransaction,
+    /// Never recorded, past its window, or spent where the store keeps no
+    /// transaction. The Axum gate answers 409 `ERR_PAYMENT_REPLAYED`.
+    Refused,
 }
 
 /// The originator string used for HMAC nonce creation/verification.
