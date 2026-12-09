@@ -89,7 +89,9 @@ closure alone; those bytes are judged and passed to the handler in
 
 The gate's statuses and codes are the reference payment middleware's
 (ts-stack@57c5f13 `packages/middleware/payment-express-middleware/src/index.ts`)
-for every situation the reference answers, and a payment the client presented
+for every situation the reference answers, except the situations
+[docs/REFERENCE-DIFFERENCES.md](docs/REFERENCE-DIFFERENCES.md) lists with an
+answer of the reference's own, and a payment the client presented
 is never answered with a 402 (a client pays on a 402): a payment that pays too
 little or another key is 400 `ERR_INVALID_PAYMENT`; a header that does not
 parse, or whose prefix, suffix or transaction is not canonical base64, is 400
@@ -109,7 +111,25 @@ accept it with `VerifiedPayment::not_newly_accepted_response()` (409
 `derivationSuffix` and `senderIdentityKey`) and a wallet call that ends in an
 error with `VerifiedPayment::wallet_error_response(&error)` (400
 `ERR_PAYMENT_FAILED`, the crate's fixed sentence; the wallet's text only in
-the response's `PaymentLogLine`, for the host's log).
+the response's `PaymentLogLine`, for the host's log, with the payment's
+`txid`, `derivationPrefix`, `derivationSuffix` and `senderIdentityKey`).
+
+After a wallet error the gate releases the payment's prefix back to that
+payment's transaction (`PaymentStorage::release_derivation_prefix`), once:
+the same payment presented again reaches the handler once more, with
+`VerifiedPayment::retaken` set (`PrefixSpend::Retaken`). On that re-take the
+handler serves a wallet answer of accepted, also when the wallet says it
+already held the transaction (`isMerge: true`); on any other attempt such an
+answer is `not_newly_accepted_response()`. Another transaction under the
+released prefix stays 400 `ERR_INVALID_DERIVATION_PREFIX`, a third
+presentation is 409 before the handler, and of two presentations at once
+one reaches the handler. This holds where the store answers the release and
+the re-take exactly (`MemoryPaymentStorage` does) and every gate that shares
+a wallet identity uses one store. A host's store that keeps the provided
+`release_derivation_prefix` releases nothing: the payment presented again is
+409 `ERR_PAYMENT_REPLAYED`. The example (`examples/axum_server.rs`) shows the
+handler's wallet call and its three answers, and its auth layer writes each
+answer's `PaymentLogLine` to its log.
 
 The full check (`verify_payment`, `verify_payment_async`), called directly,
 judges a BEEF with no Atomic prefix by the transaction written last, which no
@@ -124,9 +144,9 @@ records every prefix it issues in a `PaymentStorage` for the store's TTL
 (`PaymentGate::with_prefix_store`; by default `MemoryPaymentStorage` and one
 hour) and spends it for the payment's txid when a payment under it is
 verified (`PaymentStorage::spend_derivation_prefix`); a second payment under
-the same prefix is refused before the handler or its wallet is called: the
-same transaction 409 `ERR_PAYMENT_REPLAYED`, another 400
-`ERR_INVALID_DERIVATION_PREFIX`. The reference keys replay by the txid
+the same prefix is refused before the handler or its wallet is called (but
+for the one re-take after a wallet error, above): the same transaction 409
+`ERR_PAYMENT_REPLAYED`, another 400 `ERR_INVALID_DERIVATION_PREFIX`. The reference keys replay by the txid
 alone.
 
 `tools/reference-client/` drives the example server with the reference's own
