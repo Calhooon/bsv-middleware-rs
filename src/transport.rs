@@ -145,9 +145,9 @@ pub fn build_request_payload(
 /// - `authorization`
 /// - the content type, as the reference's `authenticatedContentType`: the
 ///   media type alone (trimmed as ECMAScript trims), except
-///   `multipart/form-data` in any case, whose value is signed whole. The key
-///   library takes as the content type any name that begins `content-type`
-///   (docs/REFERENCE-DIFFERENCES.md).
+///   `multipart/form-data` in any case, whose value is signed whole. The
+///   content type is the header named `content-type` alone: a longer name
+///   that begins with it (`Content-Type-Options`) is left out.
 ///
 /// Names are lower-cased and sorted as the reference sorts them
 /// (`localeCompare`).
@@ -452,22 +452,29 @@ mod tests {
         ));
     }
 
-    /// The content type is taken by its name's prefix, as the key library
-    /// 0.9.5 takes it (`signed_request_headers`): a header whose name begins
-    /// `content-type` is signed as the content type. The reference reads the
-    /// exact name `content-type` (docs/REFERENCE-DIFFERENCES.md); this test
-    /// changes with the key library's release that reads it so.
+    /// The content type is the header named `content-type` alone, as the
+    /// reference reads it: a longer name that begins with it
+    /// (`Content-Type-Options`) is not in the signed list, alone or beside
+    /// the content type.
     #[test]
-    fn a_name_that_begins_content_type_is_signed_as_the_key_library_signs_it() {
-        let signed = filter_signable_headers(&owned(&[
+    fn a_name_that_begins_content_type_is_not_the_content_type() {
+        let alone = filter_signable_headers(&owned(&[
             ("Content-Type-Options", "nosniff; x=1"),
             ("x-bsv-b", "b"),
         ]))
         .unwrap();
+        assert_eq!(alone, [("x-bsv-b".to_string(), "b".to_string())]);
+
+        let beside = filter_signable_headers(&owned(&[
+            ("Content-Type-Options", "nosniff"),
+            ("Content-Type", "application/json; charset=utf-8"),
+            ("x-bsv-b", "b"),
+        ]))
+        .unwrap();
         assert_eq!(
-            signed,
+            beside,
             [
-                ("content-type-options".to_string(), "nosniff".to_string()),
+                ("content-type".to_string(), "application/json".to_string()),
                 ("x-bsv-b".to_string(), "b".to_string()),
             ]
         );

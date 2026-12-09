@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1] - 2026-12-09
+
+- Builds on bsv-rs 0.9.6 and later 0.9 releases (`bsv-rs = "0.9.6"` by caret; 0.9.6 resolves; the features unchanged: `auth`, `wallet`, `transaction`).
+- The signed request headers take the content type by its exact name: `transport::filter_signable_headers` (bsv-rs 0.9.6's `signed_request_headers`) signs the header named `content-type` alone, as the reference's client and auth middleware read it; a header whose name is longer and begins `content-type` (`Content-Type-Options`) is left out of the list, as every other unsigned header is. `build_request_payload` and `HttpRequestData::to_payload` build their preimages from that list. What a caller meets: a host that builds a request's preimage with these helpers from headers holding such a name signs and verifies it without that header, as the reference's middleware does; a client that signs with these helpers signs it the same way. The content type itself, its value's rule (`multipart/form-data` whole, any other its media type) and every other header are unchanged. Pinned by `a_name_that_begins_content_type_is_not_the_content_type`.
+- `verify_payment_async` asks the header service's mining tip for every entry `verify_payment` asks it for (bsv-rs 0.9.6's `AsyncStreamVerifier`, bsv-rs #1512); the Axum gate reads through `verify_payment`.
+- The 22 BRC-29 vectors are unchanged.
+
 ## [0.7.0] - 2026-12-09
 
 - Builds on bsv-rs 0.9.5 and later 0.9 releases (`bsv-rs = "0.9.5"` by caret; 0.9.5 resolves; the features unchanged: `auth`, `wallet`, `transaction`).
