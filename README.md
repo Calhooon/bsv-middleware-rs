@@ -92,17 +92,24 @@ The gate's statuses and codes are the reference payment middleware's
 for every situation the reference answers, and a payment the client presented
 is never answered with a 402 (a client pays on a 402): a payment that pays too
 little or another key is 400 `ERR_INVALID_PAYMENT`; a header that does not
-parse, or whose transaction is not base64, is 400 `ERR_MALFORMED_PAYMENT`; a
-payment under a prefix already spent or expired is 409
-`ERR_PAYMENT_REPLAYED`; every 503 `ERR_PAYMENT_UNAVAILABLE` carries
-`retryable: true` and `Retry-After: 5`. A spend declined at a bound of this
-host (`UnverifiableReason::is_decline`) is 422 `ERR_PAYMENT_NOT_JUDGED`,
-`NoHeaderService` is 500. The answers the reference has none for are listed
-in [docs/REFERENCE-DIFFERENCES.md](docs/REFERENCE-DIFFERENCES.md). The gate
-does not internalize the payment: the handler receives `VerifiedPayment` and
-internalizes it with its wallet (a wallet that does not newly accept it is
-the reference's 409 `ERR_PAYMENT_REPLAYED`, one that refuses it 400
-`ERR_PAYMENT_FAILED`).
+parse, or whose prefix, suffix or transaction is not canonical base64, is 400
+`ERR_MALFORMED_PAYMENT`; the same payment presented again is 409
+`ERR_PAYMENT_REPLAYED`, another transaction under a spent prefix 400
+`ERR_INVALID_DERIVATION_PREFIX`, a prefix past its window 409
+`ERR_PAYMENT_REPLAYED`; a header service that cannot answer is 503
+`ERR_HEADER_SERVICE_UNAVAILABLE`; every 503 carries `retryable: true` and
+`Retry-After: 5`. A spend declined at a bound of this host
+(`UnverifiableReason::is_decline`) is 422 `ERR_PAYMENT_NOT_JUDGED`, no header
+service 500 `ERR_PAYMENT_INTERNAL`. The answers the reference has none for are
+listed in [docs/REFERENCE-DIFFERENCES.md](docs/REFERENCE-DIFFERENCES.md). The
+gate does not internalize the payment: the handler receives `VerifiedPayment`
+and internalizes it with its wallet, and answers a wallet that does not newly
+accept it with `VerifiedPayment::not_newly_accepted_response()` (409
+`ERR_PAYMENT_REPLAYED`, naming `txid`, `derivationPrefix`,
+`derivationSuffix` and `senderIdentityKey`) and a wallet call that ends in an
+error with `VerifiedPayment::wallet_error_response(&error)` (400
+`ERR_PAYMENT_FAILED`, the crate's fixed sentence; the wallet's text only in
+the response's `PaymentLogLine`, for the host's log).
 
 The full check (`verify_payment`, `verify_payment_async`), called directly,
 judges a BEEF with no Atomic prefix by the transaction written last, which no
@@ -115,10 +122,12 @@ entries.
 BRC-105 says each `derivationPrefix` can only be used once, so the gate
 records every prefix it issues in a `PaymentStorage` for the store's TTL
 (`PaymentGate::with_prefix_store`; by default `MemoryPaymentStorage` and one
-hour) and consumes it when a payment under it is verified; a second payment
-under the same prefix, whatever its transaction, is refused 409
-`ERR_PAYMENT_REPLAYED` before the handler or its wallet is called. The
-reference keys replay by the txid alone.
+hour) and spends it for the payment's txid when a payment under it is
+verified (`PaymentStorage::spend_derivation_prefix`); a second payment under
+the same prefix is refused before the handler or its wallet is called: the
+same transaction 409 `ERR_PAYMENT_REPLAYED`, another 400
+`ERR_INVALID_DERIVATION_PREFIX`. The reference keys replay by the txid
+alone.
 
 `tools/reference-client/` drives the example server with the reference's own
 client (`@bsv/sdk` `AuthFetch`); CI runs it.

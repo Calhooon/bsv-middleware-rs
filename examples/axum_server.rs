@@ -487,8 +487,11 @@ async fn hello(Extension(auth): Extension<Authenticated>) -> Response {
 /// the verified payment, which carries `x-bsv-payment-satoshis-paid` on the
 /// answer. Internalize `payment.transaction` (Atomic BEEF) with your wallet
 /// (protocol "wallet payment", the prefix, suffix and sender below) before
-/// relying on the funds; answer a wallet that does not newly accept it 409
-/// `ERR_PAYMENT_REPLAYED`, and one that refuses it 400 `ERR_PAYMENT_FAILED`.
+/// relying on the funds; answer a wallet that does not newly accept it with
+/// `payment.not_newly_accepted_response()` (409 `ERR_PAYMENT_REPLAYED`), and a
+/// wallet call that ends in an error with `payment.wallet_error_response(&e)`
+/// (400 `ERR_PAYMENT_FAILED`); write each answer's `PaymentLogLine` to your
+/// log.
 async fn generate(payment: VerifiedPayment) -> Response {
     Json(json!({
         "result": "Here is your generated content!",
@@ -550,7 +553,7 @@ async fn main() {
 
     // Your header service (a ChainTracks you run, a cached header store):
     // implement `HeaderService` for it. With none, every payment is refused
-    // as a server fault (500 ERR_SERVER_MISCONFIGURED), never served unchecked.
+    // as a server fault (500 ERR_PAYMENT_INTERNAL), never served unchecked.
     let header_service: Option<Arc<dyn HeaderService>> = std::env::var("EXAMPLE_HEADER_ROOTS")
         .ok()
         .map(|list| Arc::new(fixed_roots(&list)) as Arc<dyn HeaderService>);
