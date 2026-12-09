@@ -417,4 +417,78 @@ mod tests {
         };
         assert_eq!(data.url(), "/api/test");
     }
+
+    /// The signed lists are the key library's
+    /// (`bsv_rs::auth::transports::signed_request_headers`,
+    /// `signed_response_headers`) wherever both rules take the headers:
+    /// any case, any order, the content type's forms. They differ in two
+    /// places, held here: a signed name given twice is signed twice here,
+    /// as the reference's client signs it, where the key library refuses
+    /// the list; a header whose name only begins `content-type` is not
+    /// signed here, as the reference's middleware reads the content type
+    /// by its exact name, where the key library signs it.
+    #[test]
+    fn the_signed_lists_are_the_key_librarys_where_both_rules_take_them() {
+        use bsv_rs::auth::transports::{signed_request_headers, signed_response_headers};
+        let owned = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect()
+        };
+        let sets: [&[(&str, &str)]; 5] = [
+            &[],
+            &[
+                ("X-Bsv-Zed", "z"),
+                ("x-bsv-a1", "digit"),
+                ("Authorization", "t"),
+                ("x-bsv-a-b", "hyphen"),
+                ("Accept", "*/*"),
+                ("x-bsv-a_b", "low line"),
+                ("x-bsv-authx", "auth"),
+                ("Content-Type", " application/json ; charset=utf-8"),
+            ],
+            &[(
+                "content-type",
+                "\u{feff}Multipart/Form-Data\u{feff}; boundary=b",
+            )],
+            &[
+                ("CONTENT-TYPE", "\u{85}text/plain\u{85}; q=1"),
+                ("x-bsv-payment", "p"),
+            ],
+            &[
+                ("x-bsv-auth-nonce", "n"),
+                ("host", "h"),
+                ("X-BSV-Z.Y", "dot"),
+            ],
+        ];
+        for set in sets {
+            let headers = owned(set);
+            assert_eq!(
+                filter_signable_headers(&headers),
+                signed_request_headers(set.iter().copied()).unwrap(),
+                "{set:?}"
+            );
+            let ours = HttpResponseData {
+                request_id: [1u8; 32],
+                status: 200,
+                headers: headers.clone(),
+                body: b"{}".to_vec(),
+            };
+            let library = HttpResponse {
+                request_id: [1u8; 32],
+                status: 200,
+                headers: signed_response_headers(set.iter().copied()).unwrap(),
+                body: b"{}".to_vec(),
+            };
+            assert_eq!(ours.to_payload(), library.to_payload(), "{set:?}");
+        }
+        let twice = [("X-Bsv-A", "1"), ("x-bsv-a", "2")];
+        assert_eq!(filter_signable_headers(&owned(&twice)).len(), 2);
+        assert!(signed_request_headers(twice).is_err());
+        assert!(signed_response_headers(twice).is_err());
+        let prefixed = [("content-type-x", "v")];
+        assert!(filter_signable_headers(&owned(&prefixed)).is_empty());
+        assert_eq!(signed_request_headers(prefixed).unwrap().len(), 1);
+    }
 }
