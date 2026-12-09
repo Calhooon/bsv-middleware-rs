@@ -22,7 +22,7 @@ to a body or a response.
 | The same payment presented again | 409 `ERR_PAYMENT_REPLAYED` from the wallet's answer or the replay store, after the wallet is called (`index.ts:306-308`, `:333-335`) | 409 `ERR_PAYMENT_REPLAYED`, "This payment was already used.", before the handler | The same status and code; the gate's record of the prefix answers it first. |
 | Another transaction under a prefix already spent | No record per prefix: the new transaction goes to the wallet and, newly accepted, is served (`index.ts:458-494`) | 400 `ERR_INVALID_DERIVATION_PREFIX` before the handler, where the store keeps the transaction each prefix was spent by (`PaymentStorage::spend_derivation_prefix`; `MemoryPaymentStorage` does); 409 `ERR_PAYMENT_REPLAYED` at a store that keeps none | BRC-105: each prefix pays once. This payment was not taken; its payer asks for a new challenge. |
 | A prefix past its window, or never recorded by the gate's store | Prefixes are checked by their HMAC alone and have no window | 409 `ERR_PAYMENT_REPLAYED` | The gate records each prefix it issues for its window and pays it once. |
-| The same payment presented again after the handler's wallet call ended in an error | The middleware calls the wallet again: served when it newly accepts the payment; 409 `ERR_PAYMENT_REPLAYED` when it says it already held it, `accepted: true, isMerge: true` (`index.ts:166-175`, `:306-308`) | Reaches the handler once more, with `VerifiedPayment::retaken` set, where the store answers `PrefixSpend::Retaken` (the prefix released back to this payment's transaction by `PaymentStorage::release_derivation_prefix`); the handler serves a wallet answer of accepted, `isMerge: true` included. Two conditions make it so: the store answers the release and the re-take exactly (one release per prefix, one re-take per release, under concurrent calls; `MemoryPaymentStorage` does), and every gate that shares a wallet identity uses one store. A store that keeps the provided `release_derivation_prefix` releases nothing: 409 `ERR_PAYMENT_REPLAYED` before the handler. Presented a third time: 409 before the handler. Another transaction under the released prefix: 400 `ERR_INVALID_DERIVATION_PREFIX` | The released attempt served nothing, and the exact re-take is this payment's one more attempt at this gate; the reference keeps no record per prefix and cannot tell this case from a payment served before. |
+| The same payment presented again after the handler's wallet call ended in an error | The middleware calls the wallet again: served when it newly accepts the payment; 409 `ERR_PAYMENT_REPLAYED` when it says it already held it, `accepted: true, isMerge: true` (`index.ts:166-175`, `:306-308`) | Reaches the handler once more, with `VerifiedPayment::retaken` set, where the store answers `PrefixSpend::Retaken` (the prefix released back to this payment's transaction by `PaymentStorage::release_derivation_prefix`); the handler serves a wallet answer of accepted, `isMerge: true` included. Every wallet-error answer releases the prefix back to that same transaction, a re-take's included: a re-take whose wallet call ends in an error again is released again, and the payment presented after it reaches the handler as a re-take. A served re-take is spent for good: presented again, 409 before the handler. Another transaction under the released prefix: 400 `ERR_INVALID_DERIVATION_PREFIX`. Of two presentations at once, one reaches the handler. Two conditions make it so: the store answers the release and the re-take exactly (one re-take per release, under concurrent calls; `MemoryPaymentStorage` does), and every gate that shares a wallet identity uses one store. A store that keeps the provided `release_derivation_prefix` releases nothing: 409 `ERR_PAYMENT_REPLAYED` before the handler. The handler answers `wallet_error_response` only for its wallet call's error, before any paid work and with nothing served, and never moves that answer's extensions onto another answer | Each released attempt served nothing, and the exact re-take is this payment's next attempt at this gate; the reference keeps no record per prefix and cannot tell this case from a payment served before. |
 | The wallet does not newly accept the payment, or its call ends in an error | The middleware calls the wallet: 409 `ERR_PAYMENT_REPLAYED` (`index.ts:306-309`), 400 `ERR_PAYMENT_FAILED` (`index.ts:348-351`) | The handler calls its wallet and answers with `VerifiedPayment::not_newly_accepted_response` (409 `ERR_PAYMENT_REPLAYED` naming `txid`, `derivationPrefix`, `derivationSuffix`, `senderIdentityKey`) or `VerifiedPayment::wallet_error_response` (400 `ERR_PAYMENT_FAILED`, this crate's fixed sentence), each with one `PaymentLogLine` for the host's log | The gate hands `VerifiedPayment` to a handler that internalizes it with the host's own wallet. |
 | A price of zero | Passes with a payment record of 0 satoshis | Passes; no `VerifiedPayment` is inserted | No payment was taken. |
 
@@ -38,16 +38,16 @@ to a body or a response.
   payment's `txid`, `derivationPrefix` and `derivationSuffix` and the
   payer's `senderIdentityKey`, what a payer or a host needs to settle that
   payment by hand. The 400 of `VerifiedPayment::wallet_error_response` says,
-  on a payment's first attempt: "The payment could not be accepted. Nothing
-  was served. Present this same payment once more; if it is refused, ask
-  for a new challenge and pay with a new transaction. The payment already
-  sent is the host's to settle or return."; on its re-take: "The payment
-  could not be accepted. Nothing was served. Do not present this payment
-  again: ask for a new challenge and pay with a new transaction. The payment
-  already sent is the host's to settle or return." The wallet's own text is
-  never in a body: it is in the response's `PaymentLogLine` alone, with the
-  payment's `txid`, `derivationPrefix`, `derivationSuffix` and
-  `senderIdentityKey`. Neither carries `x-bsv-payment-satoshis-paid`.
+  on every attempt, a re-take's included: "The payment could not be
+  accepted. Nothing was served. Present this same payment once more; if it
+  is refused, ask for a new challenge and pay with a new transaction. The
+  payment already sent is the host's to settle or return." The wallet's own
+  text is never in a body: it is in the response's `PaymentLogLine` alone,
+  with the payment's `txid`, `derivationPrefix`, `derivationSuffix` and
+  `senderIdentityKey`; when the store did not release the prefix, the line
+  ends `released=false` (and `releaseError="…"`, the store's text, when the
+  release failed): the payment presented again is then 409. Neither carries
+  `x-bsv-payment-satoshis-paid`.
 - The gate's 409 for a prefix it cannot spend (past its window, never
   recorded, or spent at a store that keeps no transaction per prefix)
   carries a `PaymentLogLine`, `payment.prefix_refused`, naming the same

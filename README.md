@@ -6,7 +6,7 @@ the crate supplies protocol verification.
 
 This tree is **0.7.0** (`Cargo.toml` says 0.7.0); each release is the tag
 `v<version>`, published on crates.io as the same version. It depends on
-**bsv-rs 0.9** (0.9.3 or later) by caret, and the re-exported bsv-rs types come from that
+**bsv-rs 0.9** (0.9.5 or later) by caret, and the re-exported bsv-rs types come from that
 line, so a consumer moves bsv-rs and this crate together.
 [CHANGELOG.md](CHANGELOG.md) records each release; the repository's Releases
 page carries one Release per tag.
@@ -114,22 +114,36 @@ error with `VerifiedPayment::wallet_error_response(&error)` (400
 the response's `PaymentLogLine`, for the host's log, with the payment's
 `txid`, `derivationPrefix`, `derivationSuffix` and `senderIdentityKey`).
 
-After a wallet error the gate releases the payment's prefix back to that
-payment's transaction (`PaymentStorage::release_derivation_prefix`), once:
-the same payment presented again reaches the handler once more, with
-`VerifiedPayment::retaken` set (`PrefixSpend::Retaken`). On that re-take the
-handler serves a wallet answer of accepted, also when the wallet says it
-already held the transaction (`isMerge: true`); on any other attempt such an
-answer is `not_newly_accepted_response()`. Another transaction under the
-released prefix stays 400 `ERR_INVALID_DERIVATION_PREFIX`, a third
-presentation is 409 before the handler, and of two presentations at once
-one reaches the handler. This holds where the store answers the release and
-the re-take exactly (`MemoryPaymentStorage` does) and every gate that shares
-a wallet identity uses one store. A host's store that keeps the provided
+After every wallet error the gate releases the payment's prefix back to that
+payment's transaction (`PaymentStorage::release_derivation_prefix`): the same
+payment presented again reaches the handler once more, with
+`VerifiedPayment::retaken` set (`PrefixSpend::Retaken`). A re-take whose
+wallet call ends in an error again is released again, so the payment
+presented after it reaches the handler again; a re-take that is served is
+spent for good, and the payment presented after it is 409 before the
+handler. On a re-take the handler serves a wallet answer of accepted, also
+when the wallet says it already held the transaction (`isMerge: true`); on
+any other attempt such an answer is `not_newly_accepted_response()`. Another
+transaction under the released prefix stays 400
+`ERR_INVALID_DERIVATION_PREFIX`, and of two presentations at once one
+reaches the handler. This holds where the store answers the release and the
+re-take exactly (`MemoryPaymentStorage` does) and every gate that shares a
+wallet identity uses one store. A host's store that keeps the provided
 `release_derivation_prefix` releases nothing: the payment presented again is
-409 `ERR_PAYMENT_REPLAYED`. The example (`examples/axum_server.rs`) shows the
-handler's wallet call and its three answers, and its auth layer writes each
-answer's `PaymentLogLine` to its log.
+409 `ERR_PAYMENT_REPLAYED`. A release that does not happen is noted on the
+wallet error's `PaymentLogLine` (`released=false`, and `releaseError="…"`
+when the store failed).
+
+A handler answers `wallet_error_response` only for its wallet call's error,
+before any paid work and with nothing served, and never moves that answer's
+extensions onto another answer: the re-take serves the payment again. A
+wallet whose answer carries no `isMerge` (bsv-rs's `InternalizeActionResult`
+has `accepted` alone) is read as newly accepted when `accepted` is true; the
+gate's record of the prefix is then the only guard against serving one
+payment twice, so every gate that shares that wallet identity uses one exact
+store. The example (`examples/axum_server.rs`) shows the handler's wallet
+call and its three answers, and its auth layer writes each answer's
+`PaymentLogLine` to its log.
 
 The full check (`verify_payment`, `verify_payment_async`), called directly,
 judges a BEEF with no Atomic prefix by the transaction written last, which no
@@ -145,7 +159,7 @@ records every prefix it issues in a `PaymentStorage` for the store's TTL
 hour) and spends it for the payment's txid when a payment under it is
 verified (`PaymentStorage::spend_derivation_prefix`); a second payment under
 the same prefix is refused before the handler or its wallet is called (but
-for the one re-take after a wallet error, above): the same transaction 409
+for the re-take after a wallet error, above): the same transaction 409
 `ERR_PAYMENT_REPLAYED`, another 400 `ERR_INVALID_DERIVATION_PREFIX`. The reference keys replay by the txid
 alone.
 
