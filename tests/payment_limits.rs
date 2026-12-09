@@ -13,7 +13,7 @@ use bsv_middleware_rs::{
     PaymentToVerify, PaymentVerdict, Reason, UnverifiableReason,
 };
 use bsv_rs::primitives::{sha256d, to_var_int};
-use bsv_rs::transaction::{Beef, MerklePath, ATOMIC_BEEF, BEEF_V2};
+use bsv_rs::transaction::{Beef, MerklePath, Txid, ATOMIC_BEEF, BEEF_V2};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -146,17 +146,20 @@ fn chain_atomic(count: usize, padding: usize) -> (Vec<u8>, Vec<(u32, String)>) {
     let mut subject = txid(&funding);
     let root = display(&subject);
     let mut beef = Beef::new();
-    let bump = beef.merge_bump(MerklePath::from_coinbase_txid(&root, HEIGHT));
-    beef.merge_raw_tx(funding, Some(bump));
+    let bump = beef.merge_bump(MerklePath::from_coinbase_txid(
+        Txid::from_hex(&root).unwrap(),
+        HEIGHT,
+    ));
+    beef.merge_raw_tx(funding, Some(bump)).unwrap();
     for nonce in 1..count {
         let last = nonce + 1 == count;
         let raw = raw_tx(&[subject], nonce as u32, if last { padding } else { 0 });
         subject = txid(&raw);
-        beef.merge_raw_tx(raw, None);
+        beef.merge_raw_tx(raw, None).unwrap();
     }
-    assert_eq!(beef.txs.len(), count);
+    assert_eq!(beef.txs().len(), count);
     let bytes = beef
-        .to_binary_atomic(&display(&subject))
+        .to_binary_atomic(Txid::from_hex(&display(&subject)).unwrap())
         .expect("Atomic BEEF");
     (bytes, vec![(HEIGHT, root)])
 }
@@ -171,17 +174,20 @@ fn funded_atomic(bump_count: usize) -> (Vec<u8>, Vec<(u32, String)>) {
         let funding = raw_tx(&[[0xAA; 32]], nonce as u32, 0);
         let id = txid(&funding);
         let height = HEIGHT + nonce as u32;
-        let bump = beef.merge_bump(MerklePath::from_coinbase_txid(&display(&id), height));
-        beef.merge_raw_tx(funding, Some(bump));
+        let bump = beef.merge_bump(MerklePath::from_coinbase_txid(
+            Txid::from_hex(&display(&id)).unwrap(),
+            height,
+        ));
+        beef.merge_raw_tx(funding, Some(bump)).unwrap();
         sources.push(id);
         roots.push((height, display(&id)));
     }
     let subject = raw_tx(&sources, 0, 0);
-    let id = display(&txid(&subject));
-    beef.merge_raw_tx(subject, None);
-    assert_eq!(beef.bumps.len(), bump_count);
-    assert_eq!(beef.txs.len(), bump_count + 1);
-    (beef.to_binary_atomic(&id).expect("Atomic BEEF"), roots)
+    let id = Txid::from_hex(&display(&txid(&subject))).unwrap();
+    beef.merge_raw_tx(subject, None).unwrap();
+    assert_eq!(beef.bumps().len(), bump_count);
+    assert_eq!(beef.txs().len(), bump_count + 1);
+    (beef.to_binary_atomic(id).expect("Atomic BEEF"), roots)
 }
 
 /// The heights of `roots`, lowest first: the order the door asks in.
@@ -353,21 +359,20 @@ async fn a_root_the_headers_do_not_carry_is_a_mismatch_at_any_size() {
 async fn the_output_check_reads_the_declared_atomic_subject() {
     let (honest, roots) = chain_atomic(3, 0);
     let mut beef = Beef::from_binary(&honest).expect("honest BEEF");
-    let subject = beef.atomic_txid.clone().expect("Atomic subject");
+    let subject = beef.atomic_txid.expect("Atomic subject");
     // A retained descendant that underpays, framed by hand after the
     // declared subject: bsv-rs 0.8.1's `to_binary_atomic` writes the
     // subject's closure and would drop it. The Atomic prefix, then the V2
     // BEEF of every entry, the descendant last as a raw transaction.
-    let mut wire = [0u8; 32];
-    wire.copy_from_slice(&hex::decode(&subject).unwrap());
+    let mut wire = subject.to_display_bytes();
     wire.reverse();
     let mut descendant = raw_tx(&[wire], 99, 0);
     let satoshis = descendant.len() - 14;
     descendant[satoshis..satoshis + 8].copy_from_slice(&(PRICE - 1).to_le_bytes());
-    beef.merge_raw_tx(descendant.clone(), None);
+    beef.merge_raw_tx(descendant.clone(), None).unwrap();
     let mut bytes = ATOMIC_BEEF.to_le_bytes().to_vec();
     bytes.extend_from_slice(&wire);
-    bytes.extend(beef.to_binary());
+    bytes.extend(beef.to_binary().unwrap());
     assert_eq!(bytes[36..40], BEEF_V2.to_le_bytes());
     let mut tail = vec![0x00];
     tail.extend_from_slice(&descendant);

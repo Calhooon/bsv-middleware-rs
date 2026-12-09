@@ -1,0 +1,15 @@
+{
+  "name": "bsv-middleware-rs-reference-client-check",
+  "private": true,
+  "description": "The reference's own client (@bsv/sdk AuthFetch) driving examples/axum_server.rs.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "check": "node check.mjs"
+  },
+  "dependencies": {
+    "@bsv/sdk": "4.2.0"
+  }
+}

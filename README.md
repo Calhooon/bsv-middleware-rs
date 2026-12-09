@@ -4,9 +4,9 @@ Framework-independent BRC-31 authentication and BRC-29 payment middleware for
 BSV, with an optional Axum payment gate. Supply storage and a header service;
 the crate supplies protocol verification.
 
-This tree is **0.6.7** (`Cargo.toml` says 0.6.7); each release is the tag
+This tree is **0.7.0** (`Cargo.toml` says 0.7.0); each release is the tag
 `v<version>`, published on crates.io as the same version. It depends on
-**bsv-rs 0.8.15** by caret, and the re-exported bsv-rs types come from that
+**bsv-rs 0.9** (0.9.5 or later) by caret, and the re-exported bsv-rs types come from that
 line, so a consumer moves bsv-rs and this crate together.
 [CHANGELOG.md](CHANGELOG.md) records each release; the repository's Releases
 page carries one Release per tag.
@@ -15,7 +15,7 @@ page carries one Release per tag.
 
 ```toml
 [dependencies]
-bsv-middleware-rs = { version = "0.6.7", features = ["axum"] }
+bsv-middleware-rs = { version = "0.7.0", features = ["axum"] }
 ```
 
 The `axum` feature (off by default) adds the Axum 0.8 gate in `axum_layer`.
@@ -39,7 +39,7 @@ about the payment and is never an acceptance.
 | `WrongScript` | The output is not locked to the expected BRC-29 script. |
 | `NoHeaderService` | No header service is configured: a server fault, checked before anything else. |
 | `RootMismatch` | The header at the proof's height carries a different merkle root. |
-| `Unverifiable` | The payment cannot be verified; `UnverifiableReason::is_server_side()` says whether the server (header lookup failed, mining context unavailable) or the payer is why. |
+| `Unverifiable` | The payment cannot be verified; `UnverifiableReason::is_server_side()` says whether the server (header lookup failed, mining tip unreadable) or the payer is why; `is_decline()` marks a payment not judged at a bound of this host (its size, a script's memory, a check that reads the chain's tip where the host names none through `HeaderService::mining_tip`). |
 
 `verify_payment_output_only` and its async form check the output alone (no
 header service, no BEEF structure, no spends, no roots), for a host whose next
@@ -56,7 +56,8 @@ The `axum` feature exports `PaymentGate`, `require_payment` and
 `AuthContext`) and before the handler. It accepts the payment in the
 `x-bsv-payment` header or, when that header names no `transaction`, as the
 request body, which it reads and verifies; the 402
-challenge names both transports (`x-bsv-payment-transports: header,body`).
+challenge names the transports in the reference's names, the header alone
+(`x-bsv-payment-transports: header`): the body transport is this crate's own.
 The gate reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes of a payment
 (614,400, 600 KiB), in the header or the body, or the figure the host names
 with `PaymentGate::with_payment_bytes_limit`; a larger payment is refused
@@ -78,19 +79,92 @@ default (`enableMultipart = false`), and answers a larger part 413 with
 `packages/middleware/payment-express-middleware/src/index.ts:366`, `:368`,
 `:268-273`); the status here matches, the code differs on purpose (not
 judged is not malformed), and the default here is lower.
-Underpaid and wrong-script payments get a 402 with a fresh challenge, a
-server-side `Unverifiable` gets 503, `NoHeaderService` gets 500, and other
-refusals get 400. The gate does not internalize the payment: the handler
-receives `VerifiedPayment` and internalizes it with its wallet.
+The gate takes a payment only as Atomic BEEF (BRC-95), the form a BRC-100
+wallet's `createAction` returns: a transaction with no Atomic prefix is
+answered 400 `ERR_INVALID_PAYMENT` with a description of what to send, before
+the prefix is spent and before the handler. The payment is re-formed as the
+reference re-forms it, the declared transaction with its own dependency
+closure alone; those bytes are judged and passed to the handler in
+`VerifiedPayment::transaction`.
+
+The gate's statuses and codes are the reference payment middleware's
+(ts-stack@57c5f13 `packages/middleware/payment-express-middleware/src/index.ts`)
+for every situation the reference answers, except the situations
+[docs/REFERENCE-DIFFERENCES.md](docs/REFERENCE-DIFFERENCES.md) lists with an
+answer of the reference's own, and a payment the client presented
+is never answered with a 402 (a client pays on a 402): a payment that pays too
+little or another key is 400 `ERR_INVALID_PAYMENT`; a header that does not
+parse, or whose prefix, suffix or transaction is not canonical base64, is 400
+`ERR_MALFORMED_PAYMENT`; the same payment presented again is 409
+`ERR_PAYMENT_REPLAYED`, another transaction under a spent prefix 400
+`ERR_INVALID_DERIVATION_PREFIX`, a prefix past its window 409
+`ERR_PAYMENT_REPLAYED`; a header service that cannot answer is 503
+`ERR_HEADER_SERVICE_UNAVAILABLE`; every 503 carries `retryable: true` and
+`Retry-After: 5`. A spend declined at a bound of this host
+(`UnverifiableReason::is_decline`) is 422 `ERR_PAYMENT_NOT_JUDGED`, no header
+service 500 `ERR_PAYMENT_INTERNAL`. The answers the reference has none for are
+listed in [docs/REFERENCE-DIFFERENCES.md](docs/REFERENCE-DIFFERENCES.md). The
+gate does not internalize the payment: the handler receives `VerifiedPayment`
+and internalizes it with its wallet, and answers a wallet that does not newly
+accept it with `VerifiedPayment::not_newly_accepted_response()` (409
+`ERR_PAYMENT_REPLAYED`, naming `txid`, `derivationPrefix`,
+`derivationSuffix` and `senderIdentityKey`) and a wallet call that ends in an
+error with `VerifiedPayment::wallet_error_response(&error)` (400
+`ERR_PAYMENT_FAILED`, the crate's fixed sentence; the wallet's text only in
+the response's `PaymentLogLine`, for the host's log, with the payment's
+`txid`, `derivationPrefix`, `derivationSuffix` and `senderIdentityKey`).
+
+After every wallet error the gate releases the payment's prefix back to that
+payment's transaction (`PaymentStorage::release_derivation_prefix`): the same
+payment presented again reaches the handler once more, with
+`VerifiedPayment::retaken` set (`PrefixSpend::Retaken`). A re-take whose
+wallet call ends in an error again is released again, so the payment
+presented after it reaches the handler again; a re-take that is served is
+spent for good, and the payment presented after it is 409 before the
+handler. On a re-take the handler serves a wallet answer of accepted, also
+when the wallet says it already held the transaction (`isMerge: true`); on
+any other attempt such an answer is `not_newly_accepted_response()`. Another
+transaction under the released prefix stays 400
+`ERR_INVALID_DERIVATION_PREFIX`, and of two presentations at once one
+reaches the handler. This holds where the store answers the release and the
+re-take exactly (`MemoryPaymentStorage` does) and every gate that shares a
+wallet identity uses one store. A host's store that keeps the provided
+`release_derivation_prefix` releases nothing: the payment presented again is
+409 `ERR_PAYMENT_REPLAYED`. A release that does not happen is noted on the
+wallet error's `PaymentLogLine` (`released=false`, and `releaseError="…"`
+when the store failed).
+
+A handler answers `wallet_error_response` only for its wallet call's error,
+before any paid work and with nothing served, and never moves that answer's
+extensions onto another answer: the re-take serves the payment again. A
+wallet whose answer carries no `isMerge` (bsv-rs's `InternalizeActionResult`
+has `accepted` alone) is read as newly accepted when `accepted` is true; the
+gate's record of the prefix is then the only guard against serving one
+payment twice, so every gate that shares that wallet identity uses one exact
+store. The example (`examples/axum_server.rs`) shows the handler's wallet
+call and its three answers, and its auth layer writes each answer's
+`PaymentLogLine` to its log.
+
+The full check (`verify_payment`, `verify_payment_async`), called directly,
+judges a BEEF with no Atomic prefix by the transaction written last, which no
+unproven entry of the BEEF may spend (`UnverifiableReason::SubjectNotLast`,
+`SubjectNotDetermined`); it asks the reader once the BEEF is read whole and
+keeps nothing of its own to learn it. The output-only check judges the
+transaction written last of such a BEEF and holds no rule about its other
+entries.
 
 BRC-105 says each `derivationPrefix` can only be used once, so the gate
 records every prefix it issues in a `PaymentStorage` for the store's TTL
 (`PaymentGate::with_prefix_store`; by default `MemoryPaymentStorage` and one
-hour) and consumes it when a payment under it is verified; a second payment
-under the same prefix, whatever its transaction, is refused 402
-`ERR_INVALID_DERIVATION_PREFIX` with a fresh challenge before the handler or
-its wallet is called, where the reference TypeScript middleware keys replay by
-the txid and takes it as a new payment (the divergence).
+hour) and spends it for the payment's txid when a payment under it is
+verified (`PaymentStorage::spend_derivation_prefix`); a second payment under
+the same prefix is refused before the handler or its wallet is called (but
+for the re-take after a wallet error, above): the same transaction 409
+`ERR_PAYMENT_REPLAYED`, another 400 `ERR_INVALID_DERIVATION_PREFIX`. The reference keys replay by the txid
+alone.
+
+`tools/reference-client/` drives the example server with the reference's own
+client (`@bsv/sdk` `AuthFetch`); CI runs it.
 
 The derivation prefix a 402 issues is the 48-byte nonce of the reference's
 shape: 16 random bytes and the whole 32-byte HMAC of them under the protocol

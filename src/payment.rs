@@ -56,6 +56,91 @@ pub trait PaymentStorage: Send + Sync {
     /// Consumes a derivation prefix (returns true if it existed and was consumed).
     /// This prevents replay attacks — each prefix can only be used once.
     async fn consume_derivation_prefix(&self, derivation_prefix: &str) -> Result<bool>;
+
+    /// Spends a derivation prefix for the payment `txid` (display hex): the
+    /// Axum gate's call. [`PrefixSpend::Spent`] when the prefix was recorded,
+    /// is within its window and is now spent by this payment; a store that
+    /// keeps the transaction each prefix was spent by answers
+    /// [`PrefixSpend::SameTransaction`] or [`PrefixSpend::OtherTransaction`]
+    /// for a spent prefix, within its window.
+    ///
+    /// The provided method spends through
+    /// [`consume_derivation_prefix`](Self::consume_derivation_prefix) and
+    /// keeps no transaction: a prefix it cannot spend is
+    /// [`PrefixSpend::Refused`].
+    async fn spend_derivation_prefix(
+        &self,
+        derivation_prefix: &str,
+        txid: &str,
+    ) -> Result<PrefixSpend> {
+        let _ = txid;
+        Ok(
+            if self.consume_derivation_prefix(derivation_prefix).await? {
+                PrefixSpend::Spent
+            } else {
+                PrefixSpend::Refused
+            },
+        )
+    }
+
+    /// Releases a prefix spent by the payment `txid` (display hex) back to
+    /// that transaction: the Axum gate's call each time the handler's
+    /// wallet call ended in an error (the handler answered
+    /// `VerifiedPayment::wallet_error_response`), on a re-take too.
+    /// `true` when released: the prefix was spent by `txid`, is within its
+    /// window and is held by it (spent or re-taken, not released already).
+    /// The next [`spend_derivation_prefix`](Self::spend_derivation_prefix)
+    /// of it for `txid` answers [`PrefixSpend::Retaken`], once per release;
+    /// for any other transaction it stays [`PrefixSpend::OtherTransaction`].
+    ///
+    /// A store that implements it answers both calls exactly: one re-take
+    /// per release, under concurrent calls and across every gate that
+    /// shares the wallet identity and so the store.
+    ///
+    /// The provided method releases nothing (`false`): the payment
+    /// presented again is answered as a spent prefix.
+    async fn release_derivation_prefix(&self, derivation_prefix: &str, txid: &str) -> Result<bool> {
+        let _ = (derivation_prefix, txid);
+        Ok(false)
+    }
+}
+
+/// What [`PaymentStorage::spend_derivation_prefix`] found.
+///
+/// A later release may add an answer: a match on it ends in a wildcard arm.
+///
+/// ```compile_fail,E0004
+/// use bsv_middleware_rs::PrefixSpend;
+/// fn named(spend: PrefixSpend) -> u8 {
+///     match spend {
+///         PrefixSpend::Spent => 0,
+///         PrefixSpend::SameTransaction => 1,
+///         PrefixSpend::OtherTransaction => 2,
+///         PrefixSpend::Refused => 3,
+///         PrefixSpend::Retaken => 4,
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PrefixSpend {
+    /// Recorded, within its window, and now spent by this payment.
+    Spent,
+    /// Already spent by this same transaction. The Axum gate answers 409
+    /// `ERR_PAYMENT_REPLAYED`, "This payment was already used.".
+    SameTransaction,
+    /// Already spent by another transaction. The Axum gate answers 400
+    /// `ERR_INVALID_DERIVATION_PREFIX`: this payment was not taken, and its
+    /// payer asks for a new challenge.
+    OtherTransaction,
+    /// Never recorded, past its window, or spent where the store keeps no
+    /// transaction. The Axum gate answers 409 `ERR_PAYMENT_REPLAYED`.
+    Refused,
+    /// Spent by this same transaction, released back to it
+    /// ([`PaymentStorage::release_derivation_prefix`]), and now taken
+    /// again by it, once per release. The Axum gate hands the payment to the handler
+    /// with `VerifiedPayment::retaken` set.
+    Retaken,
 }
 
 /// The originator string used for HMAC nonce creation/verification.
@@ -97,6 +182,9 @@ pub fn create_derivation_prefix(wallet: &ProtoWallet) -> Result<String> {
         protocol_id: Protocol::new(SecurityLevel::Counterparty, PREFIX_PROTOCOL),
         key_id: STANDARD.encode(random_bytes),
         counterparty: None,
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
     })?;
 
     // Nonce = base64(random || the whole HMAC)
@@ -135,6 +223,9 @@ pub fn verify_derivation_prefix(wallet: &ProtoWallet, nonce: &str) -> Result<boo
                 protocol_id: Protocol::new(SecurityLevel::Counterparty, PREFIX_PROTOCOL),
                 key_id: STANDARD.encode(random_bytes),
                 counterparty: None,
+                privileged: None,
+                privileged_reason: None,
+                seek_permission: None,
             }) {
                 Ok(result) => Ok(result.valid),
                 Err(bsv_rs::Error::WalletError(message)) if message == HMAC_MISMATCH => Ok(false),
@@ -163,6 +254,9 @@ fn verify_prefix_issued_before_0_6_6(wallet: &ProtoWallet, nonce_bytes: &[u8]) -
         protocol_id: Protocol::new(SecurityLevel::Silent, PREFIX_PROTOCOL),
         key_id: STANDARD.encode(random_bytes),
         counterparty: None,
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
     })?;
     Ok(bool::from(hmac_result.hmac[..16].ct_eq(claimed_tag)))
 }
@@ -272,6 +366,9 @@ mod tests {
                 protocol_id: Protocol::new(level, "server hmac"),
                 key_id: STANDARD.encode(random_bytes),
                 counterparty: None,
+                privileged: None,
+                privileged_reason: None,
+                seek_permission: None,
             })
             .unwrap();
         let mut nonce_bytes = random_bytes.to_vec();
@@ -293,6 +390,9 @@ mod tests {
                 protocol_id: Protocol::new(SecurityLevel::Silent, "server hmac"),
                 key_id: STANDARD.encode(random_bytes),
                 counterparty: None,
+                privileged: None,
+                privileged_reason: None,
+                seek_permission: None,
             })
             .unwrap();
 
@@ -334,6 +434,9 @@ mod tests {
                 protocol_id: Protocol::new(SecurityLevel::Counterparty, "server hmac"),
                 key_id: STANDARD.encode(random_bytes),
                 counterparty: None,
+                privileged: None,
+                privileged_reason: None,
+                seek_permission: None,
             })
             .unwrap();
         assert_eq!(tag, expected.hmac.as_slice());
