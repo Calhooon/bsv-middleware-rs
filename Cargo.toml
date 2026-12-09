@@ -12,14 +12,14 @@ categories = ["authentication", "cryptography", "web-programming"]
 # The workflows, the repository process files and the CI tools (the
 # reference client's check) are not part of the crate (no CLAUDE.md exists
 # today; the entry keeps a later one out).
-exclude = ["/.github/", "/RELEASING.md", "/CLAUDE.md", "/tools/"]
+exclude = ["/.github/", "/RELEASING.md", "/CLAUDE.md", "/tools/", "/docs/automerge-proof-2026-10-20.md"]
 
 [dependencies]
 # BSV SDK - provides auth protocol, wallet, key derivation, and the streaming
 # BEEF reader the payment door reads through (0.4.0: `verify_stream`), and
 # the canonical varint the BRC-104 transport writes (0.6.0: `to_var_int`), and
 # the signing digest the node dispatches, which the door verifies against (0.7.0),
-# and the signed header lists the transport's own are held to (0.9.5).
+# and the signed header lists the transport takes (0.9.5).
 bsv-rs = { version = "0.9.5", features = ["auth", "wallet", "transaction"] }
 
 # Serialization

@@ -6,11 +6,12 @@
 //! bsv-rs's own payload ([`HttpRequest::to_payload`],
 //! [`HttpResponse::to_payload`]), the request ID first, an absent path,
 //! query or body written as the all-ones varint; the signed headers are
-//! chosen and sorted as the reference chooses and sorts them.
+//! the key library's lists ([`signed_request_headers`],
+//! [`signed_response_headers`]).
 
-use std::cmp::Ordering;
-
-use bsv_rs::auth::transports::{HttpRequest, HttpResponse};
+use bsv_rs::auth::transports::{
+    signed_request_headers, signed_response_headers, HttpRequest, HttpResponse,
+};
 
 /// BRC-104 authentication header names.
 pub mod auth_headers {
@@ -52,7 +53,12 @@ impl HttpRequestData {
     }
 
     /// Builds the binary payload for signature verification.
-    pub fn to_payload(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    ///
+    /// The key library's `Error::AuthError` when a signed header name is
+    /// given twice ([`filter_signable_headers`]).
+    pub fn to_payload(&self) -> bsv_rs::Result<Vec<u8>> {
         build_request_payload(
             &self.request_id,
             &self.method,
@@ -80,27 +86,24 @@ pub struct HttpResponseData {
 
 impl HttpResponseData {
     /// Builds the binary payload for response signing: bsv-rs's
-    /// [`HttpResponse`] payload over the signed headers, sorted as the
-    /// reference sorts them (its `buildResponsePayload`).
-    pub fn to_payload(&self) -> Vec<u8> {
-        let mut headers: Vec<(String, String)> = self
-            .headers
-            .iter()
-            .filter_map(|(key, value)| {
-                let lower = key.to_lowercase();
-                ((lower.starts_with("x-bsv-") || lower == "authorization")
-                    && !lower.starts_with("x-bsv-auth"))
-                .then(|| (lower, value.clone()))
-            })
-            .collect();
-        headers.sort_by(|(a, _), (b, _)| reference_order(a, b));
-        HttpResponse {
+    /// [`HttpResponse`] payload over the key library's
+    /// [`signed_response_headers`] of `headers`.
+    ///
+    /// # Errors
+    ///
+    /// The key library's `Error::AuthError` when a signed header name is
+    /// given twice (in any case): such a response is not signed, and its
+    /// host answers an error of its own in its place.
+    pub fn to_payload(&self) -> bsv_rs::Result<Vec<u8>> {
+        Ok(HttpResponse {
             request_id: self.request_id,
             status: self.status,
-            headers,
+            headers: signed_response_headers(
+                self.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())),
+            )?,
             body: self.body.clone(),
         }
-        .to_payload()
+        .to_payload())
     }
 }
 
@@ -111,6 +114,11 @@ impl HttpResponseData {
 /// path, search or body written as the all-ones varint. `search` is the
 /// URL's search with its leading `?` ([`HttpRequestData::search`]); the
 /// signed headers are [`filter_signable_headers`] of `headers`.
+///
+/// # Errors
+///
+/// The key library's `Error::AuthError` when a signed header name is given
+/// twice ([`filter_signable_headers`]).
 pub fn build_request_payload(
     request_id: &[u8; 32],
     method: &str,
@@ -118,91 +126,44 @@ pub fn build_request_payload(
     search: &str,
     headers: &[(String, String)],
     body: &[u8],
-) -> Vec<u8> {
-    HttpRequest {
+) -> bsv_rs::Result<Vec<u8>> {
+    Ok(HttpRequest {
         request_id: *request_id,
         method: method.to_string(),
         path: path.to_string(),
         search: search.to_string(),
-        headers: filter_signable_headers(headers),
+        headers: filter_signable_headers(headers)?,
         body: body.to_vec(),
     }
-    .to_payload()
+    .to_payload())
 }
 
-/// The request headers that are signed, in the order they are signed.
+/// The request headers that are signed, in the order they are signed: the
+/// key library's [`signed_request_headers`] of `headers`.
 ///
-/// As the reference's middleware chooses them (`writeRequestHeadersToWriter`):
 /// - `x-bsv-*`, except any name starting `x-bsv-auth`
 /// - `authorization`
-/// - `content-type`, as the reference's `authenticatedContentType`: the
+/// - the content type, as the reference's `authenticatedContentType`: the
 ///   media type alone (trimmed as ECMAScript trims), except
-///   `multipart/form-data` in any case, whose value is signed whole
+///   `multipart/form-data` in any case, whose value is signed whole. The key
+///   library takes as the content type any name that begins `content-type`
+///   (docs/REFERENCE-DIFFERENCES.md).
 ///
 /// Names are lower-cased and sorted as the reference sorts them
-/// (`localeCompare`, see [`reference_order`]).
-pub fn filter_signable_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
-    let mut result = Vec::new();
-    for (key, value) in headers {
-        let lower = key.to_lowercase();
-        if lower.starts_with("x-bsv-auth") {
-            continue;
-        }
-        if lower.starts_with("x-bsv-") || lower == "authorization" {
-            result.push((lower, value.clone()));
-        } else if lower == "content-type" {
-            let media_type = js_trim(value.split(';').next().unwrap_or(value));
-            let signed = if media_type.to_lowercase() == "multipart/form-data" {
-                value.clone()
-            } else {
-                media_type.to_string()
-            };
-            result.push((lower, signed));
-        }
-    }
-    result.sort_by(|(a, _), (b, _)| reference_order(a, b));
-    result
-}
-
-/// ECMAScript's `String.prototype.trim`: Unicode's `White_Space` with
-/// U+FEFF and without U+0085.
-fn js_trim(value: &str) -> &str {
-    value.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
-}
-
-/// The order the reference sorts header names in, `a.localeCompare(b)`
-/// under the root collation, for the characters a header name holds: each
-/// character's primary weight (bsv-rs's collation table, `collation_latin1.txt`,
-/// for the token's punctuation, the digits and the small letters), compared
-/// in turn, a shorter name first; then the bytes. A character outside those
-/// sorts after them by its code point.
-fn reference_order(a: &str, b: &str) -> Ordering {
-    fn weight(c: char) -> u32 {
-        match c {
-            '_' => 8,
-            '-' => 9,
-            '!' => 13,
-            '.' => 17,
-            '\'' => 19,
-            '*' => 32,
-            '&' => 35,
-            '#' => 36,
-            '%' => 37,
-            '`' => 38,
-            '^' => 40,
-            '+' => 47,
-            '|' => 55,
-            '~' => 57,
-            '$' => 61,
-            '0'..='9' => 64 + (c as u32 - '0' as u32),
-            'a'..='z' => 74 + (c as u32 - 'a' as u32),
-            other => 1000 + other as u32,
-        }
-    }
-    a.chars()
-        .map(weight)
-        .cmp(b.chars().map(weight))
-        .then_with(|| a.cmp(b))
+/// (`localeCompare`).
+///
+/// # Errors
+///
+/// The key library's `Error::AuthError` ("Authenticated request contains
+/// duplicate header: <name>") when a signed name is given twice after
+/// lower-casing. A host refuses such a request before it reads its
+/// signature, as the reference's middleware refuses it: 400
+/// `ERR_AUTH_MALFORMED`, "The authentication request is malformed." (the
+/// example server answers so).
+pub fn filter_signable_headers(
+    headers: &[(String, String)],
+) -> bsv_rs::Result<Vec<(String, String)>> {
+    signed_request_headers(headers.iter().map(|(n, v)| (n.as_str(), v.as_str())))
 }
 
 #[cfg(test)]
@@ -232,7 +193,7 @@ mod tests {
     /// body written as the all-ones varint, as the reference writes them.
     #[test]
     fn an_empty_request_is_the_key_librarys_payload_with_absent_fields() {
-        let payload = build_request_payload(&[7u8; 32], "GET", "", "", &[], &[]);
+        let payload = build_request_payload(&[7u8; 32], "GET", "", "", &[], &[]).unwrap();
         let absent = [0xFFu8; 9];
         let expected = [
             &[7u8; 32][..],
@@ -275,6 +236,7 @@ mod tests {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
         let names: Vec<String> = filter_signable_headers(&headers)
+            .unwrap()
             .into_iter()
             .map(|(k, _)| k)
             .collect();
@@ -320,7 +282,7 @@ mod tests {
             ],
             body: vec![],
         };
-        assert_eq!(response.to_payload(), library.to_payload());
+        assert_eq!(response.to_payload().unwrap(), library.to_payload());
     }
 
     /// The content type is signed as the reference's
@@ -329,7 +291,9 @@ mod tests {
     #[test]
     fn a_content_type_is_trimmed_as_the_reference_trims_it() {
         let signed = |value: &str| {
-            filter_signable_headers(&[("content-type".to_string(), value.to_string())]).remove(0)
+            filter_signable_headers(&[("content-type".to_string(), value.to_string())])
+                .unwrap()
+                .remove(0)
         };
         assert_eq!(
             signed("\u{feff}application/json\u{feff}; charset=utf-8").1,
@@ -357,7 +321,7 @@ mod tests {
             ),
             ("x-random".to_string(), "ignored".to_string()),
         ];
-        let result = filter_signable_headers(&headers);
+        let result = filter_signable_headers(&headers).unwrap();
         assert_eq!(result.len(), 3);
         // In the reference's order, not the order received.
         assert_eq!(result[0].0, "authorization");
@@ -369,7 +333,9 @@ mod tests {
     #[test]
     fn a_multipart_content_type_is_signed_whole_and_another_by_its_media_type() {
         let signed = |value: &str| {
-            filter_signable_headers(&[("Content-Type".to_string(), value.to_string())]).remove(0)
+            filter_signable_headers(&[("Content-Type".to_string(), value.to_string())])
+                .unwrap()
+                .remove(0)
         };
         for whole in [
             "multipart/form-data; boundary=XyZb0undary",
@@ -390,6 +356,121 @@ mod tests {
                 ("content-type".to_string(), media_type.to_string())
             );
         }
+    }
+
+    fn owned(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// The low line sorts before the hyphen (`x-bsv-a_b`, `x-bsv-a-b`),
+    /// where their bytes sort the other way: the request's preimage is the
+    /// one the key library's client signs, its list and its payload.
+    #[test]
+    fn the_low_line_and_the_hyphen_are_signed_as_the_key_librarys_client_signs_them() {
+        use bsv_rs::auth::transports::signed_request_headers;
+        let received = [("x-bsv-a-b", "hyphen"), ("X-Bsv-A_B", "low line")];
+        let signed = filter_signable_headers(&owned(&received)).unwrap();
+        assert_eq!(
+            signed,
+            [
+                ("x-bsv-a_b".to_string(), "low line".to_string()),
+                ("x-bsv-a-b".to_string(), "hyphen".to_string()),
+            ]
+        );
+        assert_eq!(signed, signed_request_headers(received).unwrap());
+        let request = HttpRequestData {
+            request_id: [3u8; 32],
+            method: "POST".to_string(),
+            path: "/a".to_string(),
+            search: String::new(),
+            headers: owned(&received),
+            body: b"{}".to_vec(),
+        };
+        let library = HttpRequest {
+            request_id: [3u8; 32],
+            method: "POST".to_string(),
+            path: "/a".to_string(),
+            search: String::new(),
+            headers: signed_request_headers(received).unwrap(),
+            body: b"{}".to_vec(),
+        };
+        assert_eq!(request.to_payload().unwrap(), library.to_payload());
+    }
+
+    /// A request that carries a signed header name twice, in any case, is
+    /// refused before its signature is read, as the reference's middleware
+    /// refuses it: the key library's error, naming the name.
+    #[test]
+    fn a_request_carrying_a_signed_header_name_twice_is_refused() {
+        for twice in [
+            &[("X-Bsv-A", "1"), ("accept", "*/*"), ("x-bsv-a", "2")][..],
+            &[("authorization", "a"), ("Authorization", "b")],
+            &[
+                ("content-type", "text/plain"),
+                ("Content-Type", "text/html"),
+            ],
+        ] {
+            let headers = owned(twice);
+            let refused = filter_signable_headers(&headers).unwrap_err();
+            assert!(
+                matches!(&refused, bsv_rs::Error::AuthError(words)
+                    if words.starts_with("Authenticated request contains duplicate header: ")),
+                "{twice:?}: {refused}"
+            );
+            let request = HttpRequestData {
+                request_id: [4u8; 32],
+                method: "GET".to_string(),
+                path: "/".to_string(),
+                search: String::new(),
+                headers: headers.clone(),
+                body: vec![],
+            };
+            assert!(request.to_payload().is_err(), "{twice:?}");
+            assert!(
+                build_request_payload(&[4u8; 32], "GET", "/", "", &headers, &[]).is_err(),
+                "{twice:?}"
+            );
+        }
+    }
+
+    /// A response whose host gave a signed header name twice is not signed:
+    /// its payload is the key library's error, and no preimage is built.
+    #[test]
+    fn a_response_carrying_a_signed_header_name_twice_is_not_signed() {
+        let response = HttpResponseData {
+            request_id: [5u8; 32],
+            status: 200,
+            headers: owned(&[("X-Bsv-A", "1"), ("x-bsv-a", "2")]),
+            body: b"{}".to_vec(),
+        };
+        assert!(matches!(
+            response.to_payload(),
+            Err(bsv_rs::Error::AuthError(_))
+        ));
+    }
+
+    /// The content type is taken by its name's prefix, as the key library
+    /// 0.9.5 takes it (`signed_request_headers`): a header whose name begins
+    /// `content-type` is signed as the content type. The reference reads the
+    /// exact name `content-type` (docs/REFERENCE-DIFFERENCES.md); this test
+    /// changes with the key library's release that reads it so.
+    #[test]
+    fn a_name_that_begins_content_type_is_signed_as_the_key_library_signs_it() {
+        let signed = filter_signable_headers(&owned(&[
+            ("Content-Type-Options", "nosniff; x=1"),
+            ("x-bsv-b", "b"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            signed,
+            [
+                ("content-type-options".to_string(), "nosniff".to_string()),
+                ("x-bsv-b".to_string(), "b".to_string()),
+            ]
+        );
     }
 
     #[test]
@@ -416,79 +497,5 @@ mod tests {
             body: vec![],
         };
         assert_eq!(data.url(), "/api/test");
-    }
-
-    /// The signed lists are the key library's
-    /// (`bsv_rs::auth::transports::signed_request_headers`,
-    /// `signed_response_headers`) wherever both rules take the headers:
-    /// any case, any order, the content type's forms. They differ in two
-    /// places, held here: a signed name given twice is signed twice here,
-    /// as the reference's client signs it, where the key library refuses
-    /// the list; a header whose name only begins `content-type` is not
-    /// signed here, as the reference's middleware reads the content type
-    /// by its exact name, where the key library signs it.
-    #[test]
-    fn the_signed_lists_are_the_key_librarys_where_both_rules_take_them() {
-        use bsv_rs::auth::transports::{signed_request_headers, signed_response_headers};
-        let owned = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
-            pairs
-                .iter()
-                .map(|(n, v)| (n.to_string(), v.to_string()))
-                .collect()
-        };
-        let sets: [&[(&str, &str)]; 5] = [
-            &[],
-            &[
-                ("X-Bsv-Zed", "z"),
-                ("x-bsv-a1", "digit"),
-                ("Authorization", "t"),
-                ("x-bsv-a-b", "hyphen"),
-                ("Accept", "*/*"),
-                ("x-bsv-a_b", "low line"),
-                ("x-bsv-authx", "auth"),
-                ("Content-Type", " application/json ; charset=utf-8"),
-            ],
-            &[(
-                "content-type",
-                "\u{feff}Multipart/Form-Data\u{feff}; boundary=b",
-            )],
-            &[
-                ("CONTENT-TYPE", "\u{85}text/plain\u{85}; q=1"),
-                ("x-bsv-payment", "p"),
-            ],
-            &[
-                ("x-bsv-auth-nonce", "n"),
-                ("host", "h"),
-                ("X-BSV-Z.Y", "dot"),
-            ],
-        ];
-        for set in sets {
-            let headers = owned(set);
-            assert_eq!(
-                filter_signable_headers(&headers),
-                signed_request_headers(set.iter().copied()).unwrap(),
-                "{set:?}"
-            );
-            let ours = HttpResponseData {
-                request_id: [1u8; 32],
-                status: 200,
-                headers: headers.clone(),
-                body: b"{}".to_vec(),
-            };
-            let library = HttpResponse {
-                request_id: [1u8; 32],
-                status: 200,
-                headers: signed_response_headers(set.iter().copied()).unwrap(),
-                body: b"{}".to_vec(),
-            };
-            assert_eq!(ours.to_payload(), library.to_payload(), "{set:?}");
-        }
-        let twice = [("X-Bsv-A", "1"), ("x-bsv-a", "2")];
-        assert_eq!(filter_signable_headers(&owned(&twice)).len(), 2);
-        assert!(signed_request_headers(twice).is_err());
-        assert!(signed_response_headers(twice).is_err());
-        let prefixed = [("content-type-x", "v")];
-        assert!(filter_signable_headers(&owned(&prefixed)).is_empty());
-        assert_eq!(signed_request_headers(prefixed).unwrap().len(), 1);
     }
 }

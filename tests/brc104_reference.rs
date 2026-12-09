@@ -73,7 +73,7 @@ fn the_key_librarys_recorded_request_payloads_are_rebuilt_byte_for_byte() {
             body,
         };
         assert_eq!(
-            to_hex(&request.to_payload()),
+            to_hex(&request.to_payload().unwrap()),
             case["payload"].as_str().unwrap(),
             "{name}"
         );
@@ -177,7 +177,7 @@ impl HelperServer {
             body: sent.body.clone(),
         };
         let mut rebuilt = message.clone();
-        rebuilt.payload = Some(received.to_payload());
+        rebuilt.payload = Some(received.to_payload().unwrap());
         let wallet = self.wallet();
         let verified = matches!(
             verify_message_signature(&wallet, &rebuilt, &session),
@@ -207,7 +207,7 @@ impl HelperServer {
         };
         let mut response = AuthMessage::new(MessageType::General, wallet.identity_key());
         response.your_nonce = session.peer_nonce.clone();
-        response.payload = Some(answer.to_payload());
+        response.payload = Some(answer.to_payload().unwrap());
         let signer = ProtoWallet::new(Some(self.signer.clone()));
         sign_message(&signer, &mut response, &session).unwrap();
         assert!(response.nonce.is_some(), "sign_message names its nonce");

@@ -345,7 +345,18 @@ async fn require_auth(
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
-    let signable = filter_signable_headers(&raw_headers);
+    // A signed header name given twice is refused before the body or the
+    // signature is read, as the reference's middleware refuses it.
+    let signable = match filter_signable_headers(&raw_headers) {
+        Ok(signable) => signable,
+        Err(_) => {
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                "ERR_AUTH_MALFORMED",
+                "The authentication request is malformed.",
+            )
+        }
+    };
 
     // Consume body
     let (parts, body) = request.into_parts();
@@ -356,7 +367,16 @@ async fn require_auth(
 
     // Build BRC-104 binary payload and verify signature
     let payload =
-        build_request_payload(&request_id, &method, &path, &search, &signable, &body_bytes);
+        match build_request_payload(&request_id, &method, &path, &search, &signable, &body_bytes) {
+            Ok(payload) => payload,
+            Err(_) => {
+                return err_json(
+                    StatusCode::BAD_REQUEST,
+                    "ERR_AUTH_MALFORMED",
+                    "The authentication request is malformed.",
+                )
+            }
+        };
 
     let peer_key = match PublicKey::from_hex(&identity_hex) {
         Ok(k) => k,
@@ -467,7 +487,20 @@ fn signed_response(
         headers: extra_headers.clone(),
         body: body_bytes.clone(),
     };
-    let payload = resp_data.to_payload();
+    // A response whose handler gave a signed header name twice is not
+    // signed: the host's log names the error, and the client gets a 500 in
+    // its place, unsigned.
+    let payload = match resp_data.to_payload() {
+        Ok(payload) => payload,
+        Err(e) => {
+            eprintln!("auth.response_not_signed error=\"{e}\"");
+            return err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ERR_SIGN",
+                "The response could not be signed.",
+            );
+        }
+    };
 
     // Create General response message with random nonce
     let server_key = wallet.identity_key();
