@@ -21,7 +21,9 @@ use bsv_middleware_rs::payment::{
     create_derivation_prefix, payment_headers, verify_derivation_prefix,
 };
 use bsv_middleware_rs::payment_core::{UnverifiableReason, BRC29_PROTOCOL_NAME};
-use bsv_middleware_rs::{AuthContext, HeaderLookupError, HeaderService, PaymentStorage};
+use bsv_middleware_rs::{
+    AuthContext, HeaderLookupError, HeaderService, PaymentStorage, PrefixSpend,
+};
 use bsv_rs::primitives::{sha256d, to_var_int, PrivateKey, PublicKey};
 use bsv_rs::script::LockingScript;
 use bsv_rs::transaction::{
@@ -2034,7 +2036,7 @@ async fn every_503_of_the_gate_is_retryable_with_retry_after() {
 /// What a wallet said when its call ended in an error, which the payer is
 /// not given.
 const WALLET_TEXT: &str =
-    "internalizeAction: storage at /srv/wallet/main.sqlite is locked by pid 4242";
+    "internalizeAction: storage at /srv/wallet/main.sqlite is locked by pid 4242\nretry later";
 
 /// A router whose handler answers its wallet's outcome with `answer`.
 fn handler_app(root: &str, answer: fn(&VerifiedPayment) -> Response) -> App {
@@ -2077,8 +2079,8 @@ async fn the_verified_payment_names_its_txid() {
 
 /// A wallet call that ends in an error: 400 `ERR_PAYMENT_FAILED`, the
 /// crate's fixed sentence, and the wallet's text in the one log line the
-/// response carries for the host, never in the body. The same payment
-/// presented again meets the gate: its prefix is spent.
+/// response carries for the host, never in the body. The line names the
+/// payment's four members and the wallet's text escaped, on one line.
 #[tokio::test]
 async fn a_wallet_error_answers_the_fixed_sentence_and_its_text_goes_to_the_log_alone() {
     let prefix = prefix();
@@ -2094,29 +2096,24 @@ async fn a_wallet_error_answers_the_fixed_sentence_and_its_text_goes_to_the_log_
         StatusCode::BAD_REQUEST,
         "ERR_PAYMENT_FAILED",
     );
-    assert_eq!(
-        body["description"],
-        "The payment could not be accepted. Nothing was served. Present this same payment again; if it is refused again, ask for a new challenge and pay with a new transaction. The payment already sent is the host's to settle or return."
-    );
+    assert_eq!(body["description"], WALLET_ERROR_FIRST);
     let text = body.to_string();
-    assert!(!text.contains(WALLET_TEXT), "{text}");
+    assert!(!text.contains("locked by pid"), "{text}");
     assert!(!text.contains("sqlite"), "{text}");
+    let line = response
+        .extensions()
+        .get::<PaymentLogLine>()
+        .expect("a log line")
+        .0
+        .clone();
     assert_eq!(
-        response.extensions().get::<PaymentLogLine>(),
-        Some(&PaymentLogLine(format!(
-            "payment.wallet_error txid={txid} derivationPrefix={prefix} error={WALLET_TEXT}"
-        )))
+        line,
+        format!(
+            "payment.wallet_error txid={txid} derivationPrefix={prefix} derivationSuffix={SUFFIX} senderIdentityKey={sender} error={WALLET_TEXT:?}"
+        )
     );
+    assert!(!line.contains('\n'), "one line: {line}");
     assert_eq!(header(&response, payment_headers::SATOSHIS_PAID), None);
-    let (status, response, body) =
-        send(&app, Some(&sender), Some(payment_header(&prefix, &beef))).await;
-    assert_refused(
-        status,
-        &response,
-        &body,
-        StatusCode::CONFLICT,
-        "ERR_PAYMENT_REPLAYED",
-    );
     assert_eq!(app.served.load(Ordering::SeqCst), 1);
 }
 
@@ -2158,4 +2155,225 @@ async fn a_payment_the_wallet_did_not_take_as_new_names_its_four_members_and_one
         )))
     );
     assert_eq!(header(&response, payment_headers::SATOSHIS_PAID), None);
+}
+
+// ---- a payment presented again after its wallet call ended in an error ----
+
+/// The sentence of a wallet error on the payment's first attempt.
+const WALLET_ERROR_FIRST: &str = "The payment could not be accepted. Nothing was served. Present this same payment once more; if it is refused, ask for a new challenge and pay with a new transaction. The payment already sent is the host's to settle or return.";
+
+/// The sentence of a wallet error on the payment's re-take.
+const WALLET_ERROR_RETAKEN: &str = "The payment could not be accepted. Nothing was served. Do not present this payment again: ask for a new challenge and pay with a new transaction. The payment already sent is the host's to settle or return.";
+
+/// A router over `store` (the shared store when `None`) whose handler's
+/// wallet call ends in an error on its first `errors` calls and answers
+/// accepted on every later one; a served answer names `retaken`.
+fn wallet_errs_app(
+    headers: Option<Arc<dyn HeaderService>>,
+    store: Option<Arc<dyn PaymentStorage>>,
+    errors: usize,
+) -> App {
+    let mut gate = PaymentGate::new(wallet(SERVER_KEY), PRICE, headers);
+    if let Some(store) = store {
+        gate = gate.with_prefix_store(store, 3600);
+    } else {
+        gate = gate.with_prefix_store(PREFIXES.clone(), 3600);
+    }
+    let gate = Arc::new(gate);
+    let served = Arc::new(AtomicUsize::new(0));
+    let count = served.clone();
+    let router = Router::new()
+        .route(
+            "/paid",
+            post(move |payment: VerifiedPayment| async move {
+                if count.fetch_add(1, Ordering::SeqCst) < errors {
+                    payment.wallet_error_response(&WALLET_TEXT)
+                } else {
+                    axum::Json(json!({ "retaken": payment.retaken })).into_response()
+                }
+            }),
+        )
+        .layer(axum::middleware::from_fn_with_state(gate, require_payment));
+    App { router, served }
+}
+
+/// The handler's wallet call ends in an error; the same payment presented
+/// again reaches the handler once more, marked as a re-take, and is served.
+#[tokio::test]
+async fn a_payment_presented_again_after_its_wallet_error_is_served_once() {
+    let prefix = prefix();
+    let (beef, root) = proven_beef(PRICE, &payer_script(SENDER_KEY, &prefix));
+    let app = wallet_errs_app(headers_answering_root(&root), None, 1);
+    let sender = identity(SENDER_KEY);
+    let (status, response, body) =
+        send(&app, Some(&sender), Some(payment_header(&prefix, &beef))).await;
+    assert_refused(
+        status,
+        &response,
+        &body,
+        StatusCode::BAD_REQUEST,
+        "ERR_PAYMENT_FAILED",
+    );
+    assert_eq!(body["description"], WALLET_ERROR_FIRST);
+    let (status, response, body) =
+        send(&app, Some(&sender), Some(payment_header(&prefix, &beef))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["retaken"], true);
+    assert_eq!(
+        header(&response, payment_headers::SATOSHIS_PAID),
+        Some("100")
+    );
+    assert_eq!(app.served.load(Ordering::SeqCst), 2);
+}
+
+/// After a re-take, the payment presented a third time is 409 before the
+/// handler: served on its re-take, or its re-take's wallet call ended in an
+/// error too (a prefix is released once).
+#[tokio::test]
+async fn a_third_presentation_after_a_retake_is_409_before_the_handler() {
+    for errors in [1, 2] {
+        let prefix = prefix();
+        let (beef, root) = proven_beef(PRICE, &payer_script(SENDER_KEY, &prefix));
+        let app = wallet_errs_app(headers_answering_root(&root), None, errors);
+        let sender = identity(SENDER_KEY);
+        let send_it = || send(&app, Some(&sender), Some(payment_header(&prefix, &beef)));
+        let (status, _, body) = send_it().await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, _, body) = send_it().await;
+        if errors == 1 {
+            assert_eq!(status, StatusCode::OK, "{body}");
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["code"], "ERR_PAYMENT_FAILED");
+            assert_eq!(body["description"], WALLET_ERROR_RETAKEN);
+        }
+        let (status, response, body) = send_it().await;
+        assert_refused(
+            status,
+            &response,
+            &body,
+            StatusCode::CONFLICT,
+            "ERR_PAYMENT_REPLAYED",
+        );
+        assert_eq!(body["description"], "This payment was already used.");
+        assert_eq!(app.served.load(Ordering::SeqCst), 2, "errors={errors}");
+    }
+}
+
+/// A prefix released to its own transaction stays refused to another: 400
+/// `ERR_INVALID_DERIVATION_PREFIX`, and the payment itself is still
+/// served on its re-take.
+#[tokio::test]
+async fn another_transaction_under_a_released_prefix_is_400_and_the_payment_still_served() {
+    let prefix = prefix();
+    let script = payer_script(SENDER_KEY, &prefix);
+    let (t1, root1) = proven_beef_at(HEIGHT, PRICE, &script);
+    let (t2, root2) = proven_beef_at(HEIGHT + 1, PRICE, &script);
+    let headers: Arc<dyn HeaderService> =
+        Arc::new(Roots(vec![(HEIGHT, root1), (HEIGHT + 1, root2)]));
+    let app = wallet_errs_app(Some(headers), None, 1);
+    let sender = identity(SENDER_KEY);
+    let (status, _, body) = send(&app, Some(&sender), Some(payment_header(&prefix, &t1))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, response, body) =
+        send(&app, Some(&sender), Some(payment_header(&prefix, &t2))).await;
+    assert_refused(
+        status,
+        &response,
+        &body,
+        StatusCode::BAD_REQUEST,
+        "ERR_INVALID_DERIVATION_PREFIX",
+    );
+    let (status, _, body) = send(&app, Some(&sender), Some(payment_header(&prefix, &t1))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["retaken"], true);
+    assert_eq!(app.served.load(Ordering::SeqCst), 2);
+}
+
+/// Two presentations of the payment at once after its wallet error, on the
+/// built-in store: one reaches the handler, the other is 409.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_presentations_at_once_after_a_wallet_error_reach_the_handler_once() {
+    let prefix = prefix();
+    let (beef, root) = proven_beef(PRICE, &payer_script(SENDER_KEY, &prefix));
+    let app = wallet_errs_app(headers_answering_root(&root), None, 1);
+    let sender = identity(SENDER_KEY);
+    let header = payment_header(&prefix, &beef);
+    let (status, _, body) = send(&app, Some(&sender), Some(header.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (a, b) = tokio::join!(
+        send(&app, Some(&sender), Some(header.clone())),
+        send(&app, Some(&sender), Some(header.clone()))
+    );
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    assert_eq!(app.served.load(Ordering::SeqCst), 2);
+}
+
+/// A host's store written with only the methods it had before
+/// (`consume_derivation_prefix`; the provided `spend_derivation_prefix` and
+/// `release_derivation_prefix`) releases nothing: the payment presented
+/// again after its wallet error is 409 before the handler, with a log line
+/// naming it for the host.
+#[tokio::test]
+async fn a_host_store_with_only_the_old_methods_answers_the_retry_409() {
+    let store = Arc::new(ConsumeOnly(MemoryPaymentStorage::default()));
+    let prefix = create_derivation_prefix(&wallet(SERVER_KEY)).unwrap();
+    store.store_derivation_prefix(&prefix, 3600).await.unwrap();
+    let (beef, root) = proven_beef(PRICE, &payer_script(SENDER_KEY, &prefix));
+    let app = wallet_errs_app(headers_answering_root(&root), Some(store), 1);
+    let sender = identity(SENDER_KEY);
+    let (status, _, body) = send(&app, Some(&sender), Some(payment_header(&prefix, &beef))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, response, body) =
+        send(&app, Some(&sender), Some(payment_header(&prefix, &beef))).await;
+    assert_refused(
+        status,
+        &response,
+        &body,
+        StatusCode::CONFLICT,
+        "ERR_PAYMENT_REPLAYED",
+    );
+    assert_eq!(
+        body["description"],
+        "This payment was already used, or its derivation prefix has expired."
+    );
+    assert_eq!(
+        response.extensions().get::<PaymentLogLine>(),
+        Some(&PaymentLogLine(format!(
+            "payment.prefix_refused txid={root} derivationPrefix={prefix} derivationSuffix={SUFFIX} senderIdentityKey={sender}"
+        )))
+    );
+    assert_eq!(app.served.load(Ordering::SeqCst), 1);
+}
+
+/// The built-in store releases a spent prefix to the transaction that spent
+/// it, once, and to no other; a released prefix is re-taken once.
+#[tokio::test]
+async fn the_memory_store_releases_a_prefix_once_to_its_own_transaction() {
+    let store = MemoryPaymentStorage::default();
+    let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+    assert!(!store.release_derivation_prefix("p", &a).await.unwrap());
+    store.store_derivation_prefix("p", 3600).await.unwrap();
+    assert_eq!(
+        store.spend_derivation_prefix("p", &a).await.unwrap(),
+        PrefixSpend::Spent
+    );
+    assert!(!store.release_derivation_prefix("p", &b).await.unwrap());
+    assert!(store.release_derivation_prefix("p", &a).await.unwrap());
+    assert!(!store.release_derivation_prefix("p", &a).await.unwrap());
+    assert_eq!(
+        store.spend_derivation_prefix("p", &b).await.unwrap(),
+        PrefixSpend::OtherTransaction
+    );
+    assert_eq!(
+        store.spend_derivation_prefix("p", &a).await.unwrap(),
+        PrefixSpend::Retaken
+    );
+    assert!(!store.release_derivation_prefix("p", &a).await.unwrap());
+    assert_eq!(
+        store.spend_derivation_prefix("p", &a).await.unwrap(),
+        PrefixSpend::SameTransaction
+    );
 }

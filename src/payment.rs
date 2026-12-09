@@ -82,10 +82,47 @@ pub trait PaymentStorage: Send + Sync {
             },
         )
     }
+
+    /// Releases a prefix spent by the payment `txid` (display hex) back to
+    /// that transaction: the Axum gate's call when the handler's wallet
+    /// call ended in an error (the handler answered
+    /// `VerifiedPayment::wallet_error_response`).
+    /// `true` when released: the prefix was spent by `txid`, is within its
+    /// window and was never released before. The next
+    /// [`spend_derivation_prefix`](Self::spend_derivation_prefix) of it for
+    /// `txid` answers [`PrefixSpend::Retaken`], once; for any other
+    /// transaction it stays [`PrefixSpend::OtherTransaction`].
+    ///
+    /// A store that implements it answers both calls exactly: one release
+    /// per prefix, and one re-take per release, under concurrent calls and
+    /// across every gate that shares the wallet identity and so the store.
+    ///
+    /// The provided method releases nothing (`false`): the payment
+    /// presented again is answered as a spent prefix.
+    async fn release_derivation_prefix(&self, derivation_prefix: &str, txid: &str) -> Result<bool> {
+        let _ = (derivation_prefix, txid);
+        Ok(false)
+    }
 }
 
 /// What [`PaymentStorage::spend_derivation_prefix`] found.
+///
+/// A later release may add an answer: a match on it ends in a wildcard arm.
+///
+/// ```compile_fail,E0004
+/// use bsv_middleware_rs::PrefixSpend;
+/// fn named(spend: PrefixSpend) -> u8 {
+///     match spend {
+///         PrefixSpend::Spent => 0,
+///         PrefixSpend::SameTransaction => 1,
+///         PrefixSpend::OtherTransaction => 2,
+///         PrefixSpend::Refused => 3,
+///         PrefixSpend::Retaken => 4,
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PrefixSpend {
     /// Recorded, within its window, and now spent by this payment.
     Spent,
@@ -99,6 +136,11 @@ pub enum PrefixSpend {
     /// Never recorded, past its window, or spent where the store keeps no
     /// transaction. The Axum gate answers 409 `ERR_PAYMENT_REPLAYED`.
     Refused,
+    /// Spent by this same transaction, released back to it
+    /// ([`PaymentStorage::release_derivation_prefix`]), and now taken
+    /// again by it, once. The Axum gate hands the payment to the handler
+    /// with `VerifiedPayment::retaken` set.
+    Retaken,
 }
 
 /// The originator string used for HMAC nonce creation/verification.

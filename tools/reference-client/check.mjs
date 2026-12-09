@@ -239,7 +239,7 @@ async function run () {
   )
 
   // The same payment as Atomic BEEF under the same prefix: served (the
-  // example's wallet side is a stub: its handler does not internalize).
+  // example's wallet is a stand-in that holds no coins).
   const atomic = await payment(fundings[0], lockingScript, PRICE, true)
   const paid = await send(atomic.bytes)
   const paidBody = await json(paid)

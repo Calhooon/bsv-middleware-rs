@@ -10,7 +10,7 @@ transactions the script writes: it needs no coins and broadcasts nothing.
 ```bash
 cargo build --example axum_server
 cd tools/reference-client
-npm install
+npm ci
 node check.mjs ../../target/debug/examples/axum_server
 ```
 

@@ -160,9 +160,10 @@ jobs:
       - name: Build the example server
         run: cargo build --example axum_server --features axum
 
+      # The committed lock names every package of the client's tree.
       - name: Install the reference's client
         working-directory: tools/reference-client
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Drive the example with the reference's client
         working-directory: tools/reference-client

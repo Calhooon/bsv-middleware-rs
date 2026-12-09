@@ -26,8 +26,8 @@
 //! | GET    | `/api/hello`        | Yes  | No      | Free authenticated API |
 //! | POST   | `/api/generate`     | Yes  | 100 sat | Paid API endpoint      |
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axum::{
@@ -40,7 +40,9 @@ use axum::{
     Extension, Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use bsv_middleware_rs::axum_layer::{require_payment, PaymentGate, VerifiedPayment};
+use bsv_middleware_rs::axum_layer::{
+    require_payment, PaymentGate, PaymentLogLine, VerifiedPayment,
+};
 use bsv_middleware_rs::payment::create_derivation_prefix;
 use bsv_middleware_rs::transport::{
     auth_headers, build_request_payload, filter_signable_headers, HttpResponseData,
@@ -124,6 +126,38 @@ impl SessionStorage for MemorySessionStorage {
 struct AppState {
     wallet: ProtoWallet,
     sessions: MemorySessionStorage,
+    payments: ExampleWallet,
+}
+
+// ─── A Stand-in for Your Wallet's internalizeAction ─────────────────────
+//
+// The example holds no coins and runs no wallet. This stand-in keeps each
+// payment's txid and answers as a BRC-100 wallet's `internalizeAction`
+// answers: accepted, with `isMerge: true` for a transaction it already
+// held. Put your wallet's call in its place (protocol "wallet payment",
+// output `payment.output_index`, the prefix, suffix and sender of
+// `VerifiedPayment`, the bytes `payment.transaction`).
+
+/// What a wallet's `internalizeAction` answered.
+struct Internalized {
+    accepted: bool,
+    is_merge: Option<bool>,
+}
+
+#[derive(Default)]
+struct ExampleWallet {
+    held: Mutex<HashSet<String>>,
+}
+
+impl ExampleWallet {
+    fn internalize(&self, payment: &VerifiedPayment) -> Result<Internalized, String> {
+        let mut held = self.held.lock().map_err(|e| e.to_string())?;
+        let new = held.insert(payment.txid());
+        Ok(Internalized {
+            accepted: true,
+            is_merge: Some(!new),
+        })
+    }
 }
 
 // ─── BRC-31 Handshake ───────────────────────────────────────────────────
@@ -362,6 +396,11 @@ async fn require_auth(
     // Every answer behind this layer is signed: the handler's, and the
     // payment gate's 402 and refusals.
     let response = next.run(req).await;
+    // The payment's log line for the host (the gate's or the handler's
+    // answer carries it): this example's logger is stderr.
+    if let Some(PaymentLogLine(line)) = response.extensions().get::<PaymentLogLine>() {
+        eprintln!("{line}");
+    }
     let (parts, body) = response.into_parts();
     let body = match axum::body::to_bytes(body, 10_000_000).await {
         Ok(b) => b,
@@ -378,14 +417,18 @@ async fn require_auth(
         .iter()
         .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string())))
         .collect();
-    signed_response(
+    let mut signed = signed_response(
         &state.wallet,
         &auth.session,
         &auth.request_id,
         parts.status,
         body.to_vec(),
         headers,
-    )
+    );
+    // The inner answer's extensions (its `PaymentLogLine`) go on with the
+    // signed answer, for a layer outside this one.
+    signed.extensions_mut().extend(parts.extensions);
+    signed
 }
 
 /// Helper macro — returns 401 if a header is missing.
@@ -484,15 +527,31 @@ async fn hello(Extension(auth): Extension<Authenticated>) -> Response {
 ///
 /// `require_payment` runs first: it answers 402 with a challenge, refuses a
 /// payment that does not pay this server at least the price, and hands over
-/// the verified payment, which carries `x-bsv-payment-satoshis-paid` on the
-/// answer. Internalize `payment.transaction` (Atomic BEEF) with your wallet
-/// (protocol "wallet payment", the prefix, suffix and sender below) before
-/// relying on the funds; answer a wallet that does not newly accept it with
-/// `payment.not_newly_accepted_response()` (409 `ERR_PAYMENT_REPLAYED`), and a
-/// wallet call that ends in an error with `payment.wallet_error_response(&e)`
-/// (400 `ERR_PAYMENT_FAILED`); write each answer's `PaymentLogLine` to your
-/// log.
-async fn generate(payment: VerifiedPayment) -> Response {
+/// the verified payment, which carries `x-bsv-payment-satoshis-paid` on a
+/// served answer. The handler internalizes `payment.transaction` (Atomic
+/// BEEF) with its wallet before it serves:
+///
+/// - the call ends in an error: `payment.wallet_error_response(&e)` (400
+///   `ERR_PAYMENT_FAILED`). The gate then releases the prefix back to this
+///   payment, and the same payment presented again reaches this handler
+///   once more with `payment.retaken` set;
+/// - the wallet newly accepts it (`accepted` true, `isMerge` absent or
+///   false), or, on a re-take, accepts it at all: served;
+/// - otherwise (not accepted, or a transaction the wallet already held on
+///   an attempt that is not a re-take): `payment.not_newly_accepted_response()`
+///   (409 `ERR_PAYMENT_REPLAYED`).
+///
+/// Each refusal carries a `PaymentLogLine`, which the auth layer above
+/// writes to the log.
+async fn generate(State(state): State<Arc<AppState>>, payment: VerifiedPayment) -> Response {
+    let answer = match state.payments.internalize(&payment) {
+        Ok(answer) => answer,
+        Err(e) => return payment.wallet_error_response(&e),
+    };
+    let newly_accepted = answer.accepted && answer.is_merge != Some(true);
+    if !(newly_accepted || (payment.retaken && answer.accepted)) {
+        return payment.not_newly_accepted_response();
+    }
     Json(json!({
         "result": "Here is your generated content!",
         "satoshis_paid": payment.satoshis_paid,
@@ -562,6 +621,7 @@ async fn main() {
     let state = Arc::new(AppState {
         wallet,
         sessions: MemorySessionStorage::new(),
+        payments: ExampleWallet::default(),
     });
 
     // Protected routes with auth middleware
