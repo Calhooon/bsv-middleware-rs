@@ -136,7 +136,11 @@ struct AppState {
 // answers: accepted, with `isMerge: true` for a transaction it already
 // held. Put your wallet's call in its place (protocol "wallet payment",
 // output `payment.output_index`, the prefix, suffix and sender of
-// `VerifiedPayment`, the bytes `payment.transaction`).
+// `VerifiedPayment`, the bytes `payment.transaction`). A wallet whose answer
+// carries no `isMerge` (bsv-rs's `InternalizeActionResult` has `accepted`
+// alone) is read here as newly accepted when `accepted` is true; the gate's
+// record of the prefix is then the only guard against serving one payment
+// twice, so every gate that shares that wallet identity uses one exact store.
 
 /// What a wallet's `internalizeAction` answered.
 struct Internalized {
@@ -532,8 +536,9 @@ async fn hello(Extension(auth): Extension<Authenticated>) -> Response {
 /// BEEF) with its wallet before it serves:
 ///
 /// - the call ends in an error: `payment.wallet_error_response(&e)` (400
-///   `ERR_PAYMENT_FAILED`). The gate then releases the prefix back to this
-///   payment, and the same payment presented again reaches this handler
+///   `ERR_PAYMENT_FAILED`), answered only before any paid work. The gate
+///   then releases the prefix back to this payment, after every such
+///   answer, and the same payment presented again reaches this handler
 ///   once more with `payment.retaken` set;
 /// - the wallet newly accepts it (`accepted` true, `isMerge` absent or
 ///   false), or, on a re-take, accepts it at all: served;

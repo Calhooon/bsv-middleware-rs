@@ -98,29 +98,43 @@
 //!
 //! # A payment presented again after its wallet call's error
 //!
-//! When the handler answers [`VerifiedPayment::wallet_error_response`], the
-//! gate releases the payment's prefix back to that payment's transaction
-//! ([`PaymentStorage::release_derivation_prefix`]), once. The same payment
+//! Each time the handler answers [`VerifiedPayment::wallet_error_response`],
+//! the gate releases the payment's prefix back to that payment's transaction
+//! ([`PaymentStorage::release_derivation_prefix`]). The same payment
 //! presented again within the prefix's window reaches the handler once
 //! more, with [`VerifiedPayment::retaken`] set (the store answered
-//! [`PrefixSpend::Retaken`]). On that re-take the handler serves a wallet
+//! [`PrefixSpend::Retaken`]). On a re-take the handler serves a wallet
 //! answer of accepted, also when the wallet says it already held the
-//! transaction (`isMerge: true`): the earlier attempt served nothing. On an
+//! transaction (`isMerge: true`): the released attempt served nothing. On an
 //! attempt that is not a re-take, a wallet that says it already held the
 //! transaction is answered with
-//! [`VerifiedPayment::not_newly_accepted_response`]. Another transaction
-//! under the released prefix is still 400 `ERR_INVALID_DERIVATION_PREFIX`;
-//! the payment presented a third time is 409 `ERR_PAYMENT_REPLAYED` before
-//! the handler, whatever its re-take's outcome; of two presentations at
-//! once, one reaches the handler.
+//! [`VerifiedPayment::not_newly_accepted_response`]. A re-take whose wallet
+//! call ends in an error again is released again, and the payment presented
+//! after it reaches the handler again; a re-take that is served is spent for
+//! good, and the payment presented after it is 409 `ERR_PAYMENT_REPLAYED`
+//! before the handler. Another transaction under the released prefix is
+//! still 400 `ERR_INVALID_DERIVATION_PREFIX`; of two presentations at once,
+//! one reaches the handler.
+//!
+//! The handler answers `wallet_error_response` only for its wallet call's
+//! error, before any paid work and with nothing served, and never moves
+//! that answer's extensions onto another answer: the gate releases the
+//! prefix on that answer alone, and the re-take serves the payment again.
 //!
 //! Two conditions make it so: the store answers the release and the re-take
-//! exactly (one release per prefix, one re-take per release, under
-//! concurrent calls; [`MemoryPaymentStorage`] does), and every gate that
-//! shares a wallet identity uses one store. A store that keeps the provided
+//! exactly (one re-take per release, under concurrent calls;
+//! [`MemoryPaymentStorage`] does), and every gate that shares a wallet
+//! identity uses one store. A store that keeps the provided
 //! `release_derivation_prefix` releases nothing: the payment presented
 //! again is 409 `ERR_PAYMENT_REPLAYED` before the handler, and its
-//! [`PaymentLogLine`] names it for the host to settle.
+//! [`PaymentLogLine`] names it for the host to settle. A release that does
+//! not happen is noted on the wallet error's [`PaymentLogLine`].
+//!
+//! A wallet whose answer carries no `isMerge` (bsv-rs's
+//! `InternalizeActionResult` has `accepted` alone) is read as newly accepted
+//! when `accepted` is true; the gate's record of the prefix is then the only
+//! guard against serving one payment twice, so every gate that shares that
+//! wallet identity uses one exact store.
 //!
 //! # The body transport, and the most the gate reads of a payment
 //!
@@ -330,8 +344,8 @@ pub struct MemoryPaymentStorage {
     payments: Mutex<HashMap<(String, u32), StoredPayment>>,
 }
 
-/// A spent prefix's one release: held by its transaction, released back to
-/// it, or taken again by it.
+/// Where a spent prefix stands: held by its transaction, released back to
+/// it, or taken again by it (and released again after each wallet error).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Release {
     Held,
@@ -390,7 +404,7 @@ impl PaymentStorage for MemoryPaymentStorage {
     /// Spends the prefix for `txid` and keeps that transaction for the rest
     /// of the prefix's window, so a spent prefix is told apart: the same
     /// transaction, or another; a prefix released to `txid` is taken again
-    /// by it, once.
+    /// by it, once per release.
     async fn spend_derivation_prefix(
         &self,
         derivation_prefix: &str,
@@ -424,7 +438,8 @@ impl PaymentStorage for MemoryPaymentStorage {
     }
 
     /// Releases the prefix to `txid` when `txid` spent it, within its
-    /// window, and it was never released before.
+    /// window, and holds it now (after its spend or a re-take), not
+    /// released already.
     async fn release_derivation_prefix(
         &self,
         derivation_prefix: &str,
@@ -434,7 +449,7 @@ impl PaymentStorage for MemoryPaymentStorage {
         let mut spent = self.spent.lock().unwrap_or_else(|e| e.into_inner());
         spent.retain(|_, (_, expires, _)| *expires > now);
         Ok(match spent.get_mut(derivation_prefix) {
-            Some((spent_by, _, release)) if spent_by == txid && *release == Release::Held => {
+            Some((spent_by, _, release)) if spent_by == txid && *release != Release::Released => {
                 *release = Release::Released;
                 true
             }
@@ -461,11 +476,11 @@ pub struct VerifiedPayment {
     pub derivation_suffix: String,
     /// The payer: the authenticated session's identity key.
     pub sender_identity_key: String,
-    /// `true` when this payment's earlier attempt at this gate ended in its
+    /// `true` when this payment's last attempt at this gate ended in its
     /// wallet call's error, the gate released its prefix back to it, and
     /// it is now taken again ([`PrefixSpend::Retaken`]). On a re-take a
     /// wallet answer of accepted is served, also when the wallet says it
-    /// already held the transaction (`isMerge: true`): the earlier attempt
+    /// already held the transaction (`isMerge: true`): the released attempt
     /// served nothing. On any other attempt (`false`) a wallet that says it
     /// already held the transaction is answered with
     /// [`not_newly_accepted_response`](Self::not_newly_accepted_response).
@@ -487,13 +502,9 @@ pub struct PaymentLogLine(pub String);
 #[derive(Debug, Clone, Copy)]
 struct WalletErrorAnswer;
 
-/// The description of a wallet call that ended in an error, on a payment's
-/// first attempt: the crate's own.
+/// The description of a wallet call that ended in an error, on every
+/// attempt: the crate's own.
 const WALLET_ERROR: &str = "The payment could not be accepted. Nothing was served. Present this same payment once more; if it is refused, ask for a new challenge and pay with a new transaction. The payment already sent is the host's to settle or return.";
-
-/// The description of a wallet call that ended in an error, on a payment's
-/// re-take: the crate's own.
-const WALLET_ERROR_RETAKEN: &str = "The payment could not be accepted. Nothing was served. Do not present this payment again: ask for a new challenge and pay with a new transaction. The payment already sent is the host's to settle or return.";
 
 /// The description of a payment the wallet did not take as new.
 const NOT_NEWLY_ACCEPTED: &str = "This payment was not newly accepted. Nothing was served for it and no new payment is asked for: the payment named here is the host's to settle or return by hand.";
@@ -507,24 +518,23 @@ impl VerifiedPayment {
 
     /// The handler's answer when its wallet's `internalizeAction` ends in an
     /// error: 400 `ERR_PAYMENT_FAILED` (the reference's status and code,
-    /// `index.ts:348-351`) with this crate's fixed sentence. On a payment's
-    /// first attempt the gate then releases its prefix back to it, and the
-    /// sentence tells the payer to present the same payment once more, and
-    /// to ask for a new challenge if it is refused; on a re-take
-    /// ([`retaken`](Self::retaken)) nothing is released, and the sentence
-    /// tells the payer not to present it again. The wallet's text is never
-    /// in the body: it is in the response's [`PaymentLogLine`],
-    /// `payment.wallet_error txid=<txid> derivationPrefix=<prefix>
-    /// derivationSuffix=<suffix> senderIdentityKey=<payer> error=<the
-    /// wallet's text, quoted and escaped>`, for the host to write, and with
-    /// which it can settle or return the payment by hand.
+    /// `index.ts:348-351`) with this crate's fixed sentence. The gate then
+    /// releases the payment's prefix back to it, on every attempt, a
+    /// re-take ([`retaken`](Self::retaken)) included, and the sentence tells
+    /// the payer to present the same payment once more, and to ask for a new
+    /// challenge if it is refused. Answer it only for the wallet call's
+    /// error, before any paid work and with nothing served. The wallet's
+    /// text is never in the body: it is in the response's
+    /// [`PaymentLogLine`], `payment.wallet_error txid=<txid>
+    /// derivationPrefix=<prefix> derivationSuffix=<suffix>
+    /// senderIdentityKey=<payer> error=<the wallet's text, quoted and
+    /// escaped>`, for the host to write, and with which it can settle or
+    /// return the payment by hand. When the store does not release the
+    /// prefix the gate adds ` released=false` to the line, and
+    /// ` releaseError=<the store's text, quoted and escaped>` when the
+    /// release failed: the payment presented again is then 409.
     pub fn wallet_error_response(&self, wallet_error: &dyn std::fmt::Display) -> Response {
-        let description = if self.retaken {
-            WALLET_ERROR_RETAKEN
-        } else {
-            WALLET_ERROR
-        };
-        let mut response = error(StatusCode::BAD_REQUEST, "ERR_PAYMENT_FAILED", description);
+        let mut response = error(StatusCode::BAD_REQUEST, "ERR_PAYMENT_FAILED", WALLET_ERROR);
         response.extensions_mut().insert(PaymentLogLine(format!(
             "payment.wallet_error txid={} derivationPrefix={} derivationSuffix={} senderIdentityKey={} error={:?}",
             self.txid(),
@@ -828,18 +838,28 @@ pub async fn require_payment(
     });
     let mut response = next.run(request).await;
     // The handler's wallet call ended in an error: the prefix goes back to
-    // this payment's transaction, once (never on a re-take). A store that
-    // releases nothing, or cannot, leaves it spent.
+    // this payment's transaction, after every such answer, a re-take's
+    // included. A store that releases nothing, or cannot, leaves it spent,
+    // and the answer's log line says so.
     if response
         .extensions_mut()
         .remove::<WalletErrorAnswer>()
         .is_some()
-        && !retaken
     {
-        let _ = gate
+        let note = match gate
             .prefixes
             .release_derivation_prefix(&derivation_prefix, &txid)
-            .await;
+            .await
+        {
+            Ok(true) => None,
+            Ok(false) => Some(" released=false".to_string()),
+            Err(e) => Some(format!(" released=false releaseError={:?}", e.to_string())),
+        };
+        if let (Some(note), Some(PaymentLogLine(line))) =
+            (note, response.extensions_mut().get_mut::<PaymentLogLine>())
+        {
+            line.push_str(&note);
+        }
     }
     // A handler's answer for a payment its wallet did not take carries its
     // log line, and no paid header.

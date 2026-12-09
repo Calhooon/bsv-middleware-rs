@@ -84,18 +84,18 @@ pub trait PaymentStorage: Send + Sync {
     }
 
     /// Releases a prefix spent by the payment `txid` (display hex) back to
-    /// that transaction: the Axum gate's call when the handler's wallet
-    /// call ended in an error (the handler answered
-    /// `VerifiedPayment::wallet_error_response`).
+    /// that transaction: the Axum gate's call each time the handler's
+    /// wallet call ended in an error (the handler answered
+    /// `VerifiedPayment::wallet_error_response`), on a re-take too.
     /// `true` when released: the prefix was spent by `txid`, is within its
-    /// window and was never released before. The next
-    /// [`spend_derivation_prefix`](Self::spend_derivation_prefix) of it for
-    /// `txid` answers [`PrefixSpend::Retaken`], once; for any other
-    /// transaction it stays [`PrefixSpend::OtherTransaction`].
+    /// window and is held by it (spent or re-taken, not released already).
+    /// The next [`spend_derivation_prefix`](Self::spend_derivation_prefix)
+    /// of it for `txid` answers [`PrefixSpend::Retaken`], once per release;
+    /// for any other transaction it stays [`PrefixSpend::OtherTransaction`].
     ///
-    /// A store that implements it answers both calls exactly: one release
-    /// per prefix, and one re-take per release, under concurrent calls and
-    /// across every gate that shares the wallet identity and so the store.
+    /// A store that implements it answers both calls exactly: one re-take
+    /// per release, under concurrent calls and across every gate that
+    /// shares the wallet identity and so the store.
     ///
     /// The provided method releases nothing (`false`): the payment
     /// presented again is answered as a spent prefix.
@@ -138,7 +138,7 @@ pub enum PrefixSpend {
     Refused,
     /// Spent by this same transaction, released back to it
     /// ([`PaymentStorage::release_derivation_prefix`]), and now taken
-    /// again by it, once. The Axum gate hands the payment to the handler
+    /// again by it, once per release. The Axum gate hands the payment to the handler
     /// with `VerifiedPayment::retaken` set.
     Retaken,
 }

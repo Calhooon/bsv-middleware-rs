@@ -2159,11 +2159,8 @@ async fn a_payment_the_wallet_did_not_take_as_new_names_its_four_members_and_one
 
 // ---- a payment presented again after its wallet call ended in an error ----
 
-/// The sentence of a wallet error on the payment's first attempt.
+/// The sentence of every wallet error, on a first attempt and on a re-take.
 const WALLET_ERROR_FIRST: &str = "The payment could not be accepted. Nothing was served. Present this same payment once more; if it is refused, ask for a new challenge and pay with a new transaction. The payment already sent is the host's to settle or return.";
-
-/// The sentence of a wallet error on the payment's re-take.
-const WALLET_ERROR_RETAKEN: &str = "The payment could not be accepted. Nothing was served. Do not present this payment again: ask for a new challenge and pay with a new transaction. The payment already sent is the host's to settle or return.";
 
 /// A router over `store` (the shared store when `None`) whose handler's
 /// wallet call ends in an error on its first `errors` calls and answers
@@ -2226,27 +2223,35 @@ async fn a_payment_presented_again_after_its_wallet_error_is_served_once() {
     assert_eq!(app.served.load(Ordering::SeqCst), 2);
 }
 
-/// After a re-take, the payment presented a third time is 409 before the
-/// handler: served on its re-take, or its re-take's wallet call ended in an
-/// error too (a prefix is released once).
+/// Every wallet error releases the prefix back to the payment: after one,
+/// two or three wallet errors in a row, the next presentation is served as
+/// a re-take, and a served re-take is spent for good: the presentation after
+/// it is 409 before the handler.
 #[tokio::test]
-async fn a_third_presentation_after_a_retake_is_409_before_the_handler() {
-    for errors in [1, 2] {
+async fn a_served_retake_is_spent_for_good_after_any_number_of_wallet_errors() {
+    for errors in [1, 2, 3] {
         let prefix = prefix();
         let (beef, root) = proven_beef(PRICE, &payer_script(SENDER_KEY, &prefix));
         let app = wallet_errs_app(headers_answering_root(&root), None, errors);
         let sender = identity(SENDER_KEY);
         let send_it = || send(&app, Some(&sender), Some(payment_header(&prefix, &beef)));
-        let (status, _, body) = send_it().await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        let (status, _, body) = send_it().await;
-        if errors == 1 {
-            assert_eq!(status, StatusCode::OK, "{body}");
-        } else {
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-            assert_eq!(body["code"], "ERR_PAYMENT_FAILED");
-            assert_eq!(body["description"], WALLET_ERROR_RETAKEN);
+        for attempt in 0..errors {
+            let (status, response, body) = send_it().await;
+            assert_refused(
+                status,
+                &response,
+                &body,
+                StatusCode::BAD_REQUEST,
+                "ERR_PAYMENT_FAILED",
+            );
+            assert_eq!(
+                body["description"], WALLET_ERROR_FIRST,
+                "errors={errors} attempt={attempt}"
+            );
         }
+        let (status, _, body) = send_it().await;
+        assert_eq!(status, StatusCode::OK, "errors={errors}: {body}");
+        assert_eq!(body["retaken"], true);
         let (status, response, body) = send_it().await;
         assert_refused(
             status,
@@ -2256,8 +2261,59 @@ async fn a_third_presentation_after_a_retake_is_409_before_the_handler() {
             "ERR_PAYMENT_REPLAYED",
         );
         assert_eq!(body["description"], "This payment was already used.");
-        assert_eq!(app.served.load(Ordering::SeqCst), 2, "errors={errors}");
+        assert_eq!(
+            app.served.load(Ordering::SeqCst),
+            errors + 1,
+            "errors={errors}"
+        );
     }
+}
+
+/// A re-take whose wallet call ends in an error again is released again:
+/// another transaction under the prefix is still 400
+/// `ERR_INVALID_DERIVATION_PREFIX`, and of two presentations of the payment
+/// at once, one reaches the handler and is served, the other is 409.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_wallet_error_releases_again_and_a_third_presentation_is_served() {
+    let prefix = prefix();
+    let script = payer_script(SENDER_KEY, &prefix);
+    let (t1, root1) = proven_beef_at(HEIGHT, PRICE, &script);
+    let (t2, root2) = proven_beef_at(HEIGHT + 1, PRICE, &script);
+    let headers: Arc<dyn HeaderService> =
+        Arc::new(Roots(vec![(HEIGHT, root1), (HEIGHT + 1, root2)]));
+    let app = wallet_errs_app(Some(headers), None, 2);
+    let sender = identity(SENDER_KEY);
+    let header = payment_header(&prefix, &t1);
+    for _ in 0..2 {
+        let (status, response, body) = send(&app, Some(&sender), Some(header.clone())).await;
+        assert_refused(
+            status,
+            &response,
+            &body,
+            StatusCode::BAD_REQUEST,
+            "ERR_PAYMENT_FAILED",
+        );
+        assert_eq!(body["description"], WALLET_ERROR_FIRST);
+    }
+    let (status, response, body) =
+        send(&app, Some(&sender), Some(payment_header(&prefix, &t2))).await;
+    assert_refused(
+        status,
+        &response,
+        &body,
+        StatusCode::BAD_REQUEST,
+        "ERR_INVALID_DERIVATION_PREFIX",
+    );
+    let (a, b) = tokio::join!(
+        send(&app, Some(&sender), Some(header.clone())),
+        send(&app, Some(&sender), Some(header.clone()))
+    );
+    let mut answers = [(a.0, a.2), (b.0, b.2)];
+    answers.sort_by_key(|(status, _)| *status);
+    assert_eq!(answers[0].0, StatusCode::OK, "{}", answers[0].1);
+    assert_eq!(answers[0].1["retaken"], true);
+    assert_eq!(answers[1].0, StatusCode::CONFLICT, "{}", answers[1].1);
+    assert_eq!(app.served.load(Ordering::SeqCst), 3);
 }
 
 /// A prefix released to its own transaction stays refused to another: 400
@@ -2313,9 +2369,10 @@ async fn two_presentations_at_once_after_a_wallet_error_reach_the_handler_once()
 
 /// A host's store written with only the methods it had before
 /// (`consume_derivation_prefix`; the provided `spend_derivation_prefix` and
-/// `release_derivation_prefix`) releases nothing: the payment presented
-/// again after its wallet error is 409 before the handler, with a log line
-/// naming it for the host.
+/// `release_derivation_prefix`) releases nothing: the wallet error's log
+/// line says so (`released=false`), and the payment presented again after
+/// its wallet error is 409 before the handler, with a log line naming it
+/// for the host.
 #[tokio::test]
 async fn a_host_store_with_only_the_old_methods_answers_the_retry_409() {
     let store = Arc::new(ConsumeOnly(MemoryPaymentStorage::default()));
@@ -2324,8 +2381,15 @@ async fn a_host_store_with_only_the_old_methods_answers_the_retry_409() {
     let (beef, root) = proven_beef(PRICE, &payer_script(SENDER_KEY, &prefix));
     let app = wallet_errs_app(headers_answering_root(&root), Some(store), 1);
     let sender = identity(SENDER_KEY);
-    let (status, _, body) = send(&app, Some(&sender), Some(payment_header(&prefix, &beef))).await;
+    let (status, response, body) =
+        send(&app, Some(&sender), Some(payment_header(&prefix, &beef))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        response.extensions().get::<PaymentLogLine>(),
+        Some(&PaymentLogLine(format!(
+            "payment.wallet_error txid={root} derivationPrefix={prefix} derivationSuffix={SUFFIX} senderIdentityKey={sender} error={WALLET_TEXT:?} released=false"
+        )))
+    );
     let (status, response, body) =
         send(&app, Some(&sender), Some(payment_header(&prefix, &beef))).await;
     assert_refused(
@@ -2348,10 +2412,93 @@ async fn a_host_store_with_only_the_old_methods_answers_the_retry_409() {
     assert_eq!(app.served.load(Ordering::SeqCst), 1);
 }
 
-/// The built-in store releases a spent prefix to the transaction that spent
-/// it, once, and to no other; a released prefix is re-taken once.
+/// A store whose release fails: the wallet error's log line notes it, with
+/// the store's text (`released=false releaseError="…"`), and the payment
+/// presented again is 409 before the handler.
 #[tokio::test]
-async fn the_memory_store_releases_a_prefix_once_to_its_own_transaction() {
+async fn a_release_that_fails_is_noted_in_the_wallet_errors_log_line() {
+    struct ReleaseFails(MemoryPaymentStorage);
+    #[async_trait]
+    impl PaymentStorage for ReleaseFails {
+        async fn get_payment(
+            &self,
+            txid: &str,
+            vout: u32,
+        ) -> bsv_middleware_rs::Result<Option<bsv_middleware_rs::StoredPayment>> {
+            self.0.get_payment(txid, vout).await
+        }
+        async fn payment_exists(&self, txid: &str, vout: u32) -> bsv_middleware_rs::Result<bool> {
+            self.0.payment_exists(txid, vout).await
+        }
+        async fn store_payment(
+            &self,
+            payment: &bsv_middleware_rs::StoredPayment,
+        ) -> bsv_middleware_rs::Result<()> {
+            self.0.store_payment(payment).await
+        }
+        async fn mark_spent(&self, txid: &str, vout: u32) -> bsv_middleware_rs::Result<()> {
+            self.0.mark_spent(txid, vout).await
+        }
+        async fn store_derivation_prefix(
+            &self,
+            prefix: &str,
+            ttl_seconds: u64,
+        ) -> bsv_middleware_rs::Result<()> {
+            self.0.store_derivation_prefix(prefix, ttl_seconds).await
+        }
+        async fn consume_derivation_prefix(&self, prefix: &str) -> bsv_middleware_rs::Result<bool> {
+            self.0.consume_derivation_prefix(prefix).await
+        }
+        async fn spend_derivation_prefix(
+            &self,
+            prefix: &str,
+            txid: &str,
+        ) -> bsv_middleware_rs::Result<PrefixSpend> {
+            self.0.spend_derivation_prefix(prefix, txid).await
+        }
+        async fn release_derivation_prefix(
+            &self,
+            _prefix: &str,
+            _txid: &str,
+        ) -> bsv_middleware_rs::Result<bool> {
+            Err(bsv_middleware_rs::AuthError::StorageError(
+                "release fault".into(),
+            ))
+        }
+    }
+    let store = Arc::new(ReleaseFails(MemoryPaymentStorage::default()));
+    let prefix = create_derivation_prefix(&wallet(SERVER_KEY)).unwrap();
+    store.store_derivation_prefix(&prefix, 3600).await.unwrap();
+    let (beef, root) = proven_beef(PRICE, &payer_script(SENDER_KEY, &prefix));
+    let app = wallet_errs_app(headers_answering_root(&root), Some(store), 1);
+    let sender = identity(SENDER_KEY);
+    let (status, response, body) =
+        send(&app, Some(&sender), Some(payment_header(&prefix, &beef))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        response.extensions().get::<PaymentLogLine>(),
+        Some(&PaymentLogLine(format!(
+            "payment.wallet_error txid={root} derivationPrefix={prefix} derivationSuffix={SUFFIX} senderIdentityKey={sender} error={WALLET_TEXT:?} released=false releaseError=\"Storage error: release fault\""
+        )))
+    );
+    let (status, response, body) =
+        send(&app, Some(&sender), Some(payment_header(&prefix, &beef))).await;
+    assert_refused(
+        status,
+        &response,
+        &body,
+        StatusCode::CONFLICT,
+        "ERR_PAYMENT_REPLAYED",
+    );
+    assert_eq!(app.served.load(Ordering::SeqCst), 1);
+}
+
+/// The built-in store releases a spent prefix to the transaction that spent
+/// it, and to no other, each time that transaction holds it: after its
+/// spend and after each re-take; a released prefix is re-taken once per
+/// release.
+#[tokio::test]
+async fn the_memory_store_releases_a_prefix_to_its_own_transaction_after_each_take() {
     let store = MemoryPaymentStorage::default();
     let (a, b) = ("aa".repeat(32), "bb".repeat(32));
     assert!(!store.release_derivation_prefix("p", &a).await.unwrap());
@@ -2361,19 +2508,21 @@ async fn the_memory_store_releases_a_prefix_once_to_its_own_transaction() {
         PrefixSpend::Spent
     );
     assert!(!store.release_derivation_prefix("p", &b).await.unwrap());
-    assert!(store.release_derivation_prefix("p", &a).await.unwrap());
-    assert!(!store.release_derivation_prefix("p", &a).await.unwrap());
-    assert_eq!(
-        store.spend_derivation_prefix("p", &b).await.unwrap(),
-        PrefixSpend::OtherTransaction
-    );
-    assert_eq!(
-        store.spend_derivation_prefix("p", &a).await.unwrap(),
-        PrefixSpend::Retaken
-    );
-    assert!(!store.release_derivation_prefix("p", &a).await.unwrap());
-    assert_eq!(
-        store.spend_derivation_prefix("p", &a).await.unwrap(),
-        PrefixSpend::SameTransaction
-    );
+    for _ in 0..3 {
+        assert!(store.release_derivation_prefix("p", &a).await.unwrap());
+        assert!(!store.release_derivation_prefix("p", &a).await.unwrap());
+        assert_eq!(
+            store.spend_derivation_prefix("p", &b).await.unwrap(),
+            PrefixSpend::OtherTransaction
+        );
+        assert_eq!(
+            store.spend_derivation_prefix("p", &a).await.unwrap(),
+            PrefixSpend::Retaken
+        );
+        assert_eq!(
+            store.spend_derivation_prefix("p", &a).await.unwrap(),
+            PrefixSpend::SameTransaction
+        );
+    }
+    assert!(!store.release_derivation_prefix("p", &b).await.unwrap());
 }
