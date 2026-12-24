@@ -30,23 +30,35 @@ Authentication uses `SessionStorage`; payment persistence uses
 payment check: the derived payment output and price, then each proof root
 against the configured `HeaderService`, then the scripts of the unproven
 transactions under the node's word of the spend's era. A coin whose creator
-the payment proves is read in its era; a coin whose creator it does not prove
-is read under every era its height can lie in, and where those differ the
-payment is not judged. They fetch no missing proof. An `Err` is the byte
-source's failure, or an empty expected script: it says nothing about the
-payment and is never an acceptance.
+the payment proves at or above the Genesis height is read in its era; a coin
+whose creator it does not prove is read under every era its height can lie in,
+and where those differ the payment is not judged. They fetch no missing proof.
+An `Err` is the byte source's failure, or an empty expected script: it says
+nothing about the payment and is never an acceptance.
+
+A payment in which an unproven transaction spends a coin proven below the
+Genesis height (620,538 on mainnet) is not judged (`NotJudged`, cause
+`beforeGenesis`; the gate's 422): these doors do not read a script under the
+rules before Genesis. A payer who holds such a coin first moves it in a
+transaction of its own and, once that transaction is mined, pays with the new
+coin and its proof.
 
 The check holds a payment whole while it judges it, so these doors read at
 most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes (614,400, 600 KiB) and answer a
 larger payment `SizeNotJudged`; `verify_payment_with_bytes_limit` and
-`verify_payment_async_with_bytes_limit` take the host's own figure, and a
-host that names a larger one gives it the memory. No count bounds a payment
-within the figure.
+`verify_payment_async_with_bytes_limit` take the host's own figure. The
+check's working memory is a multiple of the payment's bytes: measured at 34 to
+42 bytes of heap for each payment byte on the smallest links a chain can have
+(23.3 MB for a payment of 558 KB). A host that names a larger figure sizes its
+memory by that multiple of it, for each payment it judges at once. No count
+bounds a payment within the figure.
 
 A `HeaderService` answers `merkle_root_at`, and may answer `mining_tip` (the
 chain's tip), `chain_params` (mainnet's unless the host says otherwise) and
 `tip_height`. With no tip named the spend is judged at the latest activation
-the chain's parameters know.
+the chain's parameters know. A host of a chain that is not mainnet names its
+chain's parameters by overriding the provided `chain_params`: without it, its
+payments are judged at mainnet's activation heights.
 
 | PaymentVerdict | Meaning |
 |---|---|
@@ -86,9 +98,9 @@ its extensions, for a host's one `payment.not_judged` log line). The bound is on
 bytes alone; a request whose payment is in the header keeps its body. An
 ordinary payment is about a kilobyte (in 727 real payments the median was
 1.2 KB and the largest 434 KB); a host that must read a larger payment names
-its figure. A host is memory-limited. The figure is provisional: it is read
-again at each bsv-rs pin of this crate and raised to the door's natural figure
-when a pin allows it. The reference's payment middleware names 4 MiB as the
+its figure, and sizes its memory by the multiple above. The figure is
+provisional: it is read again at each bsv-rs pin of this crate and raised to
+the door's natural figure when a pin allows it. The reference's payment middleware names 4 MiB as the
 limit on the payment part of a multipart body, a transport it leaves off by
 default (`enableMultipart = false`), and answers a larger part 413 with
 `ERR_MALFORMED_PAYMENT` (ts-stack@57c5f13
@@ -133,8 +145,9 @@ the response's `PaymentLogLine`, for the host's log, with the payment's
 `txid`, `derivationPrefix`, `derivationSuffix` and `senderIdentityKey`).
 
 After every wallet error the gate releases the payment's prefix back to that
-payment's transaction (`PaymentStorage::release_derivation_prefix_for`); a
-release frees the hold of its own attempt alone. The same
+payment's transaction (`PaymentStorage::release_derivation_prefix_for`); at a
+store that keeps the attempt's mark (`MemoryPaymentStorage` does) a release
+frees the hold of its own attempt alone. The same
 payment presented again reaches the handler once more, with
 `VerifiedPayment::retaken` set (`PrefixSpend::Retaken`). A re-take whose
 wallet call ends in an error again is released again, so the payment
@@ -176,7 +189,7 @@ BRC-105 says each `derivationPrefix` can only be used once, so the gate
 records every prefix it issues in a `PaymentStorage` for the store's TTL
 (`PaymentGate::with_prefix_store`; by default `MemoryPaymentStorage` and one
 hour) and spends it for the payment's txid when a payment under it is
-verified (`PaymentStorage::spend_derivation_prefix`); a second payment under
+verified (`PaymentStorage::spend_derivation_prefix_for`); a second payment under
 the same prefix is refused before the handler or its wallet is called (but
 for the re-take after a wallet error, above): the same transaction 409
 `ERR_PAYMENT_REPLAYED`, another 400 `ERR_INVALID_DERIVATION_PREFIX`. The reference keys replay by the txid

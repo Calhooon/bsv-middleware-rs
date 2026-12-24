@@ -86,7 +86,7 @@
 //! issues in its [`PaymentStorage`] for the store's TTL (the prefix's window)
 //! and spends it for the payment's txid when a payment under it is
 //! verified, before the handler runs
-//! ([`PaymentStorage::spend_derivation_prefix`]). The same payment presented
+//! ([`PaymentStorage::spend_derivation_prefix_for`]). The same payment presented
 //! again is refused 409 `ERR_PAYMENT_REPLAYED`, the reference's answer
 //! (`index.ts:333-336`); another transaction under a spent prefix is 400
 //! `ERR_INVALID_DERIVATION_PREFIX` (this payment was not taken, and is the
@@ -331,7 +331,11 @@ impl PaymentGate {
     /// The most the gate reads of a payment, in bytes, in the header or the
     /// body ([`DEFAULT_PAYMENT_BYTES_LIMIT`] unless named here). A larger
     /// payment is refused before any of it is parsed or verified: 413
-    /// [`ERR_PAYMENT_SIZE`], no verdict on the payment.
+    /// [`ERR_PAYMENT_SIZE`], no verdict on the payment. The check's working
+    /// memory is a multiple of the payment's bytes
+    /// ([`verify_payment_with_bytes_limit`](crate::verify_payment_with_bytes_limit)
+    /// gives the measure): a host that names a larger figure sizes its memory
+    /// by it.
     pub fn with_payment_bytes_limit(mut self, bytes: usize) -> Self {
         self.payment_bytes_limit = bytes;
         self
@@ -524,9 +528,11 @@ impl PaymentStorage for MemoryPaymentStorage {
 pub struct VerifiedPayment {
     /// Satoshis read from the paying output (at least the price).
     pub satoshis_paid: u64,
-    /// The payment as Atomic BEEF, to internalize: the transaction the
-    /// Atomic prefix sent names, with its own dependency closure alone (the
-    /// reference's re-forming, `index.ts:114-117`).
+    /// The payment as Atomic BEEF, to internalize: the bytes the check
+    /// judged. They are the payment as the payer sent it, or, where the
+    /// bundle carried a transaction the payment does not rest on, the
+    /// transaction the Atomic prefix names with its own dependency closure
+    /// alone (the reference's re-forming, `index.ts:114-117`).
     pub transaction: Vec<u8>,
     /// The output that pays ([`PAYMENT_OUTPUT_INDEX`]).
     pub output_index: u32,

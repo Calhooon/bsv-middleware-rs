@@ -22,11 +22,14 @@
 //! - the spend has one height: the tip plus one, or the highest height the
 //!   payment's proofs give plus one, whichever is greater; with no tip, the
 //!   latest activation the chain's parameters know;
-//! - a coin whose creator the payment proves is read in the era of its
-//!   proven height;
+//! - a coin whose creator the payment proves at or above the Genesis height
+//!   is read in the era of its proven height;
 //! - a coin whose creator the payment does not prove is read under every era
 //!   its height can lie in: all pass, taken; all fail, refused; they differ,
 //!   not judged;
+//! - a coin proven below the Genesis height, or whose height can lie below
+//!   it, is not judged (`beforeGenesis`): no script is read under the rules
+//!   before Genesis;
 //! - a height comes only from a root the header service carries;
 //! - what the check does not settle is [`UnverifiableReason::NotJudged`], no
 //!   verdict on the payment.
@@ -47,7 +50,9 @@
 //! the figure. An ordinary payment is
 //! about a kilobyte (in 727 real payments the median was 1.2 KB and the
 //! largest 434 KB); a host that must read a larger payment names its figure.
-//! A host is memory-limited.
+//! The check's working memory is a multiple of the payment's bytes
+//! ([`verify_payment_with_bytes_limit`] gives the measure): a host that names
+//! a larger figure sizes its memory by it.
 //! The figure is provisional: it is read again at each bsv-rs pin of this
 //! crate and raised to the door's natural figure when a pin allows it.
 //!
@@ -197,8 +202,7 @@ pub enum UnverifiableReason {
         check: MiningCheck,
     },
     /// The BEEF's bytes are invalid: the offset of the byte and one of the
-    /// streaming reader's eighteen kinds (bsv-rs 0.4.0, the Lean definition
-    /// `BeefOfAnySize`). The reading stopped there.
+    /// streaming reader's kinds ([`Kind`]). The reading stopped there.
     InvalidBeef {
         /// The stream offset of the byte the refusal names.
         offset: u64,
@@ -699,8 +703,13 @@ pub async fn verify_payment<R: Read>(
 
 /// [`verify_payment`] reading at most `payment_bytes_limit` bytes of the
 /// payment, for a host that needs another figure than
-/// [`DEFAULT_PAYMENT_BYTES_LIMIT`]. The payment is held whole while it is
-/// judged: the figure is what the host can hold.
+/// [`DEFAULT_PAYMENT_BYTES_LIMIT`].
+///
+/// The payment is held whole while it is judged, and the check's working
+/// memory is a multiple of its bytes: measured at 34 to 42 bytes of heap for
+/// each payment byte on the smallest links a chain can have (23.3 MB for a
+/// payment of 558 KB). A host that names a larger figure sizes its memory by
+/// that multiple of it, for each payment it judges at once.
 pub async fn verify_payment_with_bytes_limit<R: Read>(
     payment: &PaymentToVerify<'_>,
     transaction: R,
@@ -2051,10 +2060,10 @@ mod tests {
     /// The digest the door verifies a spend against is bsv-rs 0.7.0's
     /// signing digest, the node's dispatch: BIP143 for a FORKID type without
     /// CHRONICLE, the original digest for FORKID|CHRONICLE. A signature over
-    /// the BIP143 digest under FORKID|CHRONICLE (what `SigningContext` signed
-    /// in bsv-rs 0.6.1) is refused. The FORKID|CHRONICLE spends are built at
-    /// transaction version 2, where bsv-rs applies the Chronicle rules by
-    /// default (Calhooon/bsv-rs#1064); the FORKID spend at version 1.
+    /// the BIP143 digest under FORKID|CHRONICLE is refused. The door reads each
+    /// spend under the node's word of the spend's era, Chronicle's here (the
+    /// header service names no tip). The FORKID|CHRONICLE spends are built at
+    /// transaction version 2, the FORKID spend at version 1.
     #[tokio::test]
     async fn the_door_verifies_against_the_sdks_dispatched_signing_digest() {
         const FORKID: u32 = SIGHASH_ALL | SIGHASH_FORKID;
@@ -2124,11 +2133,11 @@ mod tests {
     }
 
     /// The hash type and the transaction version together, as the door reads
-    /// them through bsv-rs's default mode (Calhooon/bsv-rs#1064): a
-    /// FORKID|CHRONICLE signature verifies at transaction version 2, where
-    /// the Chronicle rules apply by default, and a FORKID signature verifies
-    /// at version 1. Each spend is signed over its own bytes, so its digest
-    /// carries the version it is submitted at.
+    /// them under the node's word of the spend's era, Chronicle's here (the
+    /// header service names no tip): a FORKID|CHRONICLE signature verifies at
+    /// transaction version 2, and a FORKID signature verifies at version 1.
+    /// Each spend is signed over its own bytes, so its digest carries the
+    /// version it is submitted at.
     #[tokio::test]
     async fn a_chronicle_signature_at_version_2_and_a_forkid_signature_at_version_1_verify() {
         const FORKID: u32 = SIGHASH_ALL | SIGHASH_FORKID;
