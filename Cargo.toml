@@ -21,7 +21,7 @@ exclude = ["/.github/", "/RELEASING.md", "/CLAUDE.md", "/tools/"]
 # the signing digest the node dispatches, which the door verifies against (0.7.0),
 # and the signed header lists the transport takes (0.9.5), the content type
 # among them by its exact name (0.9.6). 0.9.15, as the core below requires.
-bsv-rs = { version = "0.9.15", features = ["auth", "wallet", "transaction"] }
+bsv-rs = { version = "0.11.1", features = ["auth", "wallet", "transaction"] }
 
 # The payment check: `payment_core`'s full verifiers call it whole.
 bsv-middleware-core = "0.5.2"
