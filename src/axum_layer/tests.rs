@@ -472,7 +472,7 @@ async fn every_answer_of_the_core_has_one_answer_here() {
                     offset,
                     txid: wire,
                     input: 0,
-                    cause: genesis.clone(),
+                    cause: genesis,
                 }),
             ),
             "SpendRefused",

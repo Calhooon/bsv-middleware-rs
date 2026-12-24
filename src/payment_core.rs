@@ -955,7 +955,7 @@ pub(crate) fn from_core(
             },
             _,
         ) => UnverifiableReason::OutputMissing {
-            output_index: output_index as u32,
+            output_index,
             output_count,
         },
         (Why::NoProof { .. }, _) => UnverifiableReason::NoProof,
