@@ -1,16 +1,16 @@
-//! The shared payment door reads a BEEF of any size (bsv-stack-lean, the
-//! no-limits program, NL-5; the charter `docs/charters/beef-of-any-size.md`).
+//! A payment door reads a BEEF up to one figure of bytes, the host's own
+//! (`DEFAULT_PAYMENT_BYTES_LIMIT` unless it names another), and refuses none
+//! for its counts: what it refuses under that figure, it refuses for invalid
+//! bytes, naming the offset and the kind. Past the figure a payment is not
+//! judged. The output check alone reads any length.
 //!
-//! These are 0.2.2's boundary witnesses (P0-5d, issue #57) inverted: what the
-//! door refused for its bytes or its counts it now reads, and accepts when it
-//! is valid; what it refuses, it refuses for invalid bytes, naming the offset
-//! and the kind. The numbers 4 MiB, 128 and 32 below are the bounds 0.2.2
-//! carried, kept here as plain numbers: the crate exports none of them.
+//! The numbers 4 MiB, 128 and 32 below are the bounds 0.2.2 carried, kept
+//! here as plain numbers: the crate exports none of them.
 
 use async_trait::async_trait;
 use bsv_middleware_rs::{
-    verify_payment, verify_payment_output_only, HeaderLookupError, HeaderService, Kind,
-    PaymentToVerify, PaymentVerdict, Reason, UnverifiableReason,
+    verify_payment, verify_payment_output_only, verify_payment_with_bytes_limit, HeaderLookupError,
+    HeaderService, Kind, PaymentToVerify, PaymentVerdict, Reason, UnverifiableReason,
 };
 use bsv_rs::primitives::{sha256d, to_var_int};
 use bsv_rs::transaction::{Beef, MerklePath, Txid, ATOMIC_BEEF, BEEF_V2};
@@ -77,6 +77,13 @@ async fn full(transaction: &[u8], headers: Option<&Roots>) -> PaymentVerdict {
     )
     .await
     .expect("a slice does not fail")
+}
+
+/// The full check by a host that reads a payment to `figure` bytes.
+async fn full_to(figure: usize, transaction: &[u8], headers: &Roots) -> PaymentVerdict {
+    verify_payment_with_bytes_limit(&PAYMENT, transaction, Some(headers), figure)
+        .await
+        .expect("a slice does not fail")
 }
 
 /// A refusal of the bytes: the offset and the kind.
@@ -197,7 +204,7 @@ fn heights(roots: &[(u32, String)]) -> Vec<u32> {
     heights
 }
 
-// ---- a valid payment is never refused for its bytes ----
+// ---- a payment's length is the host's figure, and nothing else ----
 
 #[tokio::test]
 async fn a_valid_payment_over_the_old_byte_bound_is_verified() {
@@ -205,7 +212,13 @@ async fn a_valid_payment_over_the_old_byte_bound_is_verified() {
     assert!(bytes.len() > OLD_MAX_BYTES + 1);
     assert_eq!(check(&bytes), PAID);
     let headers = Roots::of(&roots);
-    assert_eq!(full(&bytes, Some(&headers)).await, PAID);
+    // Not judged at the figure of a host that names none.
+    assert!(matches!(
+        full(&bytes, Some(&headers)).await,
+        PaymentVerdict::Unverifiable(UnverifiableReason::SizeNotJudged { .. })
+    ));
+    assert!(headers.asked().is_empty());
+    assert_eq!(full_to(bytes.len(), &bytes, &headers).await, PAID);
     assert_eq!(headers.asked(), vec![HEIGHT]);
 }
 
@@ -225,7 +238,10 @@ async fn garbage_over_the_old_byte_bound_is_refused_for_its_bytes_not_its_length
     assert_eq!(check(&bytes), invalid(36, Reason::BadVersion { word: 0 }));
     for text in [
         refusal(check(&bytes), "a zero version word"),
-        refusal(full(&bytes, Some(&headers)).await, "a zero version word"),
+        refusal(
+            full_to(bytes.len(), &bytes, &headers).await,
+            "a zero version word",
+        ),
     ] {
         assert!(text.contains("offset 36"), "names the offset: {text}");
         assert!(text.contains("BadVersion"), "names the kind: {text}");
@@ -314,20 +330,21 @@ async fn a_payment_cut_short_is_refused_at_the_field_that_ran_out() {
 
 #[tokio::test]
 async fn a_claimed_count_is_refused_for_the_bytes_it_does_not_have() {
-    // A plain BEEF V2 claiming 4,294,967,295 BUMPs and carrying none.
-    let mut bytes = 0xEFBE_0002u32.to_le_bytes().to_vec();
+    // An Atomic BEEF V2 claiming 4,294,967,295 BUMPs and carrying none.
+    let mut bytes = vec![1; 36];
+    bytes.extend_from_slice(&0xEFBE_0002u32.to_le_bytes());
     bytes.extend_from_slice(&[0xFE, 0xFF, 0xFF, 0xFF, 0xFF]);
     let headers = Roots::of(&[]);
-    assert_eq!(check(&bytes), invalid(9, Reason::BadVarint));
+    assert_eq!(check(&bytes), invalid(45, Reason::BadVarint));
     assert_eq!(
         full(&bytes, Some(&headers)).await,
-        invalid(9, Reason::BadVarint)
+        invalid(45, Reason::BadVarint)
     );
     for text in [
         refusal(check(&bytes), "a claimed count"),
         refusal(full(&bytes, Some(&headers)).await, "a claimed count"),
     ] {
-        assert!(text.contains("offset 9"), "names the offset: {text}");
+        assert!(text.contains("offset 45"), "names the offset: {text}");
         assert!(text.contains("BadVarint"), "names the kind: {text}");
         assert!(!text.contains("4294967295"), "names no count: {text}");
     }
@@ -429,7 +446,6 @@ fn the_crate_names_no_payment_bound() {
             "MAX_PAYMENT_BEEF_TXS",
             "MAX_PAYMENT_BEEF_BUMPS",
             "PAYMENT_BEEF_LIMITS",
-            "_with_limits",
             "BeefLimits",
             "PaymentTooLarge",
             "BeefTransactionsExceeded",

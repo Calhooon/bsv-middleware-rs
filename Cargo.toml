@@ -1,6 +1,6 @@
 [package]
 name = "bsv-middleware-rs"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 authors = ["John Calhoun <dev@calhounjohn.com>"]
 description = "Framework-agnostic BRC-31 authentication and BRC-29 payment middleware for BSV"
@@ -20,8 +20,11 @@ exclude = ["/.github/", "/RELEASING.md", "/CLAUDE.md", "/tools/"]
 # the canonical varint the BRC-104 transport writes (0.6.0: `to_var_int`), and
 # the signing digest the node dispatches, which the door verifies against (0.7.0),
 # and the signed header lists the transport takes (0.9.5), the content type
-# among them by its exact name (0.9.6).
-bsv-rs = { version = "0.9.6", features = ["auth", "wallet", "transaction"] }
+# among them by its exact name (0.9.6). 0.9.15, as the core below requires.
+bsv-rs = { version = "0.9.15", features = ["auth", "wallet", "transaction"] }
+
+# The payment check: `payment_core`'s full verifiers call it whole.
+bsv-middleware-core = "0.5.2"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -60,6 +63,8 @@ axum = ["dep:axum"]
 getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
+# The payment check's cases, rows and properties, run through this crate's doors.
+bsv-middleware-core = { version = "0.5.2", features = ["conformance"] }
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }

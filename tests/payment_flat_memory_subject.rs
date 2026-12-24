@@ -1,9 +1,7 @@
-//! With no Atomic prefix the door asks the reader whether an unproven entry
-//! spends the transaction written last, and keeps nothing of its own to
-//! learn it: at 100,000 unproven links the door's peak is the same whether
-//! the chain is written in order (the transaction written last is the
-//! payment) or its last link is written before the link it spends (the
-//! door's own refusal, `SubjectNotLast`).
+//! The payment an Atomic prefix names may be written anywhere in the BEEF, and
+//! the door's memory does not turn on where: 2,000 unproven links written in
+//! order, and with the last link written before the link it spends, are the
+//! same payment, judged alike at the same peak.
 //!
 //! One test, so the profiles do not overlap.
 
@@ -11,12 +9,9 @@ mod support {
     pub mod beef_chain;
 }
 
-use std::sync::Mutex;
-
 use async_trait::async_trait;
 use bsv_middleware_rs::{
     verify_payment, HeaderLookupError, HeaderService, PaymentToVerify, PaymentVerdict,
-    UnverifiableReason,
 };
 use support::beef_chain::{funding_root, ChainSource, HEIGHT, OP_TRUE, SATS};
 
@@ -30,17 +25,13 @@ const PAYMENT: PaymentToVerify<'static> = PaymentToVerify {
 };
 
 /// The one header the chain needs.
-struct OneHeader {
-    root: String,
-    asked: Mutex<Vec<u32>>,
-}
+struct OneHeader(String);
 
 #[async_trait]
 impl HeaderService for OneHeader {
     async fn merkle_root_at(&self, height: u32) -> Result<String, HeaderLookupError> {
-        self.asked.lock().unwrap().push(height);
         if u64::from(height) == HEIGHT {
-            Ok(self.root.clone())
+            Ok(self.0.clone())
         } else {
             Err(HeaderLookupError(format!("no header at {height}")))
         }
@@ -55,56 +46,28 @@ fn peak<T>(f: impl FnOnce() -> T) -> (u64, T) {
 }
 
 #[test]
-fn the_door_asks_whether_the_last_transaction_is_spent_with_flat_memory() {
+fn the_named_payment_is_judged_at_the_same_peak_wherever_it_is_written() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
     let mut root = funding_root();
     root.reverse();
-    let headers = OneHeader {
-        root: hex::encode(root),
-        asked: Mutex::new(Vec::new()),
+    let headers = OneHeader(hex::encode(root));
+    let n = 2_001;
+    let mut judge = |chain: ChainSource| {
+        let chain = chain.atomic();
+        let (heap, verdict) = peak(|| {
+            runtime
+                .block_on(verify_payment(&PAYMENT, chain, Some(&headers)))
+                .unwrap()
+        });
+        assert_eq!(verdict, PaymentVerdict::Verified { satoshis: SATS });
+        heap
     };
-    let links = 100_000usize;
-    let n = links + 1;
-
-    let (in_order, verdict) = peak(|| {
-        runtime
-            .block_on(verify_payment(
-                &PAYMENT,
-                ChainSource::new(n),
-                Some(&headers),
-            ))
-            .unwrap()
-    });
-    assert_eq!(verdict, PaymentVerdict::Verified { satoshis: SATS });
-
-    let (swapped, verdict) = peak(|| {
-        runtime
-            .block_on(verify_payment(
-                &PAYMENT,
-                ChainSource::with_last_two_swapped(n),
-                Some(&headers),
-            ))
-            .unwrap()
-    });
-    assert!(
-        matches!(
-            verdict,
-            PaymentVerdict::Unverifiable(UnverifiableReason::SubjectNotLast { .. })
-        ),
-        "{verdict:?}"
-    );
-    // The refusal asks no header: one ask, the chain written in order.
-    assert_eq!(*headers.asked.lock().unwrap(), vec![HEIGHT as u32]);
-
-    println!(
-        "\n  {links} unproven links: the door {in_order} B written in order (Verified); \
-         {swapped} B with the last link written first (SubjectNotLast); delta {} B",
-        swapped as i64 - in_order as i64
-    );
-    // One transaction held for its parent, and nothing that grows with the
-    // depth: a constant, as the door's own band over the SDK's reading.
+    let in_order = judge(ChainSource::new(n));
+    let swapped = judge(ChainSource::with_last_two_swapped(n));
+    println!("\n  2,000 unproven links: {in_order} B in order; {swapped} B the last link first");
+    // One transaction held for its parent: a constant.
     assert!(
         swapped.abs_diff(in_order) < 16 * 1024,
         "{swapped} B against {in_order} B"

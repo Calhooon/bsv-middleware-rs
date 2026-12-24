@@ -4,9 +4,10 @@ Framework-independent BRC-31 authentication and BRC-29 payment middleware for
 BSV, with an optional Axum payment gate. Supply storage and a header service;
 the crate supplies protocol verification.
 
-This tree is **0.7.1** (`Cargo.toml` says 0.7.1); each release is the tag
+This tree is **0.7.2** (`Cargo.toml` says 0.7.2); each release is the tag
 `v<version>`, published on crates.io as the same version. It depends on
-**bsv-rs 0.9** (0.9.6 or later) by caret, and the re-exported bsv-rs types come from that
+**bsv-rs 0.9** (0.9.15 or later) and **bsv-middleware-core 0.5** (0.5.2 or
+later, the payment check) by caret, and the re-exported bsv-rs types come from that
 line, so a consumer moves bsv-rs and this crate together.
 [CHANGELOG.md](CHANGELOG.md) records each release; the repository's Releases
 page carries one Release per tag.
@@ -15,7 +16,7 @@ page carries one Release per tag.
 
 ```toml
 [dependencies]
-bsv-middleware-rs = { version = "0.7.1", features = ["axum"] }
+bsv-middleware-rs = { version = "0.7.2", features = ["axum"] }
 ```
 
 The `axum` feature (off by default) adds the Axum 0.8 gate in `axum_layer`.
@@ -25,12 +26,27 @@ Authentication uses `SessionStorage`; payment persistence uses
 ## Payment verification
 
 `verify_payment` (over a `std::io::Read`) and `verify_payment_async` (over an
-`AsyncByteSource`) read the BEEF once through the SDK's streaming reader,
-check the derived payment output and price, execute the spends of unproven
-transactions, and compare each proof root with the configured
-`HeaderService`. They do not fetch missing proofs and refuse nothing for its
-size or its counts. An `Err` is the byte source's failure: it says nothing
-about the payment and is never an acceptance.
+`AsyncByteSource`) hand an Atomic BEEF (BRC-95) to `bsv-middleware-core`'s
+payment check: the derived payment output and price, then each proof root
+against the configured `HeaderService`, then the scripts of the unproven
+transactions under the node's word of the spend's era. A coin whose creator
+the payment proves is read in its era; a coin whose creator it does not prove
+is read under every era its height can lie in, and where those differ the
+payment is not judged. They fetch no missing proof. An `Err` is the byte
+source's failure, or an empty expected script: it says nothing about the
+payment and is never an acceptance.
+
+The check holds a payment whole while it judges it, so these doors read at
+most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes (614,400, 600 KiB) and answer a
+larger payment `SizeNotJudged`; `verify_payment_with_bytes_limit` and
+`verify_payment_async_with_bytes_limit` take the host's own figure, and a
+host that names a larger one gives it the memory. No count bounds a payment
+within the figure.
+
+A `HeaderService` answers `merkle_root_at`, and may answer `mining_tip` (the
+chain's tip), `chain_params` (mainnet's unless the host says otherwise) and
+`tip_height`. With no tip named the spend is judged at the latest activation
+the chain's parameters know.
 
 | PaymentVerdict | Meaning |
 |---|---|
@@ -39,7 +55,7 @@ about the payment and is never an acceptance.
 | `WrongScript` | The output is not locked to the expected BRC-29 script. |
 | `NoHeaderService` | No header service is configured: a server fault, checked before anything else. |
 | `RootMismatch` | The header at the proof's height carries a different merkle root. |
-| `Unverifiable` | The payment cannot be verified; `UnverifiableReason::is_server_side()` says whether the server (header lookup failed, mining tip unreadable) or the payer is why; `is_decline()` marks a payment not judged at a bound of this host (its size, a script's memory, a check that reads the chain's tip where the host names none through `HeaderService::mining_tip`). |
+| `Unverifiable` | The payment cannot be verified; `UnverifiableReason::is_server_side()` says whether the server (header lookup failed, mining tip unreadable) or the payer is why; `is_decline()` marks a payment not judged at a bound of this host (its size, a script's memory, a check that reads the chain's tip where the host names none through `HeaderService::mining_tip`), or whose spend the check did not settle (`NotJudged`, with its `cause`). |
 
 `verify_payment_output_only` and its async form check the output alone (no
 header service, no BEEF structure, no spends, no roots), for a host whose next
@@ -82,10 +98,11 @@ judged is not malformed), and the default here is lower.
 The gate takes a payment only as Atomic BEEF (BRC-95), the form a BRC-100
 wallet's `createAction` returns: a transaction with no Atomic prefix is
 answered 400 `ERR_INVALID_PAYMENT` with a description of what to send, before
-the prefix is spent and before the handler. The payment is re-formed as the
-reference re-forms it, the declared transaction with its own dependency
-closure alone; those bytes are judged and passed to the handler in
-`VerifiedPayment::transaction`.
+the prefix is spent and before the handler. The bytes the payer sent are
+judged, and passed to the handler in `VerifiedPayment::transaction`; a BEEF
+whose one fault is an entry the payment does not depend on is re-formed as
+the reference re-forms it, the declared transaction with its own dependency
+closure alone.
 
 The gate's statuses and codes are the reference payment middleware's
 (ts-stack@57c5f13 `packages/middleware/payment-express-middleware/src/index.ts`)
@@ -100,8 +117,9 @@ parse, or whose prefix, suffix or transaction is not canonical base64, is 400
 `ERR_INVALID_DERIVATION_PREFIX`, a prefix past its window 409
 `ERR_PAYMENT_REPLAYED`; a header service that cannot answer is 503
 `ERR_HEADER_SERVICE_UNAVAILABLE`; every 503 carries `retryable: true` and
-`Retry-After: 5`. A spend declined at a bound of this host
-(`UnverifiableReason::is_decline`) is 422 `ERR_PAYMENT_NOT_JUDGED`, no header
+`Retry-After: 5`. A spend not judged
+(`UnverifiableReason::is_decline`) is 422 `ERR_PAYMENT_NOT_JUDGED`, its body
+naming the `cause`, and the payer presents the same payment again; no header
 service 500 `ERR_PAYMENT_INTERNAL`. The answers the reference has none for are
 listed in [docs/REFERENCE-DIFFERENCES.md](docs/REFERENCE-DIFFERENCES.md). The
 gate does not internalize the payment: the handler receives `VerifiedPayment`
@@ -115,7 +133,8 @@ the response's `PaymentLogLine`, for the host's log, with the payment's
 `txid`, `derivationPrefix`, `derivationSuffix` and `senderIdentityKey`).
 
 After every wallet error the gate releases the payment's prefix back to that
-payment's transaction (`PaymentStorage::release_derivation_prefix`): the same
+payment's transaction (`PaymentStorage::release_derivation_prefix_for`); a
+release frees the hold of its own attempt alone. The same
 payment presented again reaches the handler once more, with
 `VerifiedPayment::retaken` set (`PrefixSpend::Retaken`). A re-take whose
 wallet call ends in an error again is released again, so the payment
@@ -130,7 +149,10 @@ reaches the handler. This holds where the store answers the release and the
 re-take exactly (`MemoryPaymentStorage` does) and every gate that shares a
 wallet identity uses one store. A host's store that keeps the provided
 `release_derivation_prefix` releases nothing: the payment presented again is
-409 `ERR_PAYMENT_REPLAYED`. A release that does not happen is noted on the
+409 `ERR_PAYMENT_REPLAYED`. A store that binds releases to attempts
+implements `spend_derivation_prefix_for` and `release_derivation_prefix_for`
+together; the provided ones call the two methods without the attempt's mark.
+A release that does not happen is noted on the
 wallet error's `PaymentLogLine` (`released=false`, and `releaseError="…"`
 when the store failed).
 
@@ -146,12 +168,9 @@ call and its three answers, and its auth layer writes each answer's
 `PaymentLogLine` to its log.
 
 The full check (`verify_payment`, `verify_payment_async`), called directly,
-judges a BEEF with no Atomic prefix by the transaction written last, which no
-unproven entry of the BEEF may spend (`UnverifiableReason::SubjectNotLast`,
-`SubjectNotDetermined`); it asks the reader once the BEEF is read whole and
-keeps nothing of its own to learn it. The output-only check judges the
-transaction written last of such a BEEF and holds no rule about its other
-entries.
+answers a BEEF with no Atomic prefix `UnverifiableReason::NotAtomic`. The
+output-only check judges the transaction written last of such a BEEF and
+holds no rule about its other entries.
 
 BRC-105 says each `derivationPrefix` can only be used once, so the gate
 records every prefix it issues in a `PaymentStorage` for the store's TTL

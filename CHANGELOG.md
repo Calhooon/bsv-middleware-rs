@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.7.2] - 2026-12-24
+
+- The payment check judges a payment's scripts under the node's word of the spend's era. `verify_payment`, `verify_payment_async` and the Axum gate hand a payment to `bsv-middleware-core` 0.5.2's check and give its answer in this crate's types. A coin whose creator the payment proves is read in the era of its proven height; a coin of an unproven creator is read under every era its height can lie in: taken where all pass, refused where all fail, not judged where they differ. What a caller meets: a spend the node's rules of its era refuse is `SpendRefused` (400), and one the payment does not settle is not judged (422).
+- A payment is Atomic BEEF (BRC-95) at the full verifiers, as it is at the gate: a BEEF with no Atomic prefix is the new `UnverifiableReason::NotAtomic`. A caller that hands them plain BEEF sends the Atomic form, as a BRC-100 wallet's `createAction` returns it. `SubjectNotLast` and `SubjectNotDetermined` stay for a host's match; no door answers them.
+- A payment is held whole while it is judged. `verify_payment` and `verify_payment_async` read at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes (614,400) and answer a larger payment `SizeNotJudged`; the new `verify_payment_with_bytes_limit` and `verify_payment_async_with_bytes_limit` take the caller's figure. A caller that hands them larger payments names one.
+- Every merkle root is asked of the header service before any script runs, so a payment refused for its scripts has its headers asked, and a root that does not match is answered ahead of a spend's refusal. The tip is asked, after the roots, for a payment that holds an unproven transaction.
+- New variant `UnverifiableReason::NotJudged { offset, txid, input, cause, detail }`, with `is_decline()` true. The gate's 422 `ERR_PAYMENT_NOT_JUDGED` names its `cause` (`coinEraUnsettled`, `beforeGenesis`, `memoryBudget`, `needsTip`, `other`) and carries `data` in the wallet server's members; the 400 of a refused spend carries `data` with `ERR_SPEND_REFUSED`, `ERR_NOT_FINAL` or `ERR_IMMATURE_COINBASE`. Every status and every code is as before.
+- Two provided methods on `HeaderService`: `chain_params()` (mainnet's; a service of another chain names its own) and `tip_height()` (the height of `mining_tip()`; a service that answers it in fewer requests overrides it).
+- A release of a derivation prefix frees the hold of its own attempt alone, from this release: `PaymentStorage` gains the provided `spend_derivation_prefix_for` and `release_derivation_prefix_for`, which carry the attempt's `AttemptToken` and by default call the two methods they extend; `MemoryPaymentStorage` implements them, and its unmarked `release_derivation_prefix` frees an unmarked hold alone.
+- The gate judges, and hands to the handler, the bytes the payer sent; it re-forms a BEEF only where that BEEF's one fault is an entry the payment does not depend on.
+- Where a payment may still be taken, every text asks for the same payment again and never for another: the 413, the 422, the wallet error's sentence and the 400 of a spent prefix.
+- An empty expected script is an `Err` of kind `InvalidInput` at the full verifiers.
+- Builds on bsv-rs 0.9.15 and later 0.9 releases, and `bsv-middleware-core` 0.5.2 and later 0.5 releases, by caret. The 22 BRC-29 vectors are unchanged; each is presented as Atomic BEEF.
+
 ## [0.7.1] - 2026-12-09
 
 - Builds on bsv-rs 0.9.6 and later 0.9 releases (`bsv-rs = "0.9.6"` by caret; 0.9.6 resolves; the features unchanged: `auth`, `wallet`, `transaction`).
