@@ -7,6 +7,10 @@ use async_trait::async_trait;
 use bsv_rs::wallet::{CreateHmacArgs, ProtoWallet, Protocol, SecurityLevel, VerifyHmacArgs};
 use subtle::ConstantTimeEq;
 
+/// One attempt's mark on a derivation prefix: 128 random bits
+/// (`bsv-middleware-core`'s token).
+pub use bsv_middleware_core::AttemptToken;
+
 use crate::error::{AuthError, Result};
 use crate::types::{BsvPayment, StoredPayment};
 
@@ -103,6 +107,41 @@ pub trait PaymentStorage: Send + Sync {
         let _ = (derivation_prefix, txid);
         Ok(false)
     }
+
+    /// [`spend_derivation_prefix`](Self::spend_derivation_prefix) by one
+    /// attempt, marked `attempt`: the Axum gate's call. A store that binds its
+    /// releases writes the mark beside the spend or the re-take, in the same
+    /// indivisible step, replacing an earlier attempt's.
+    ///
+    /// Implement it together with
+    /// [`release_derivation_prefix_for`](Self::release_derivation_prefix_for)
+    /// or not at all. The provided methods drop the mark and call the two
+    /// methods above, whose release frees by prefix and transaction.
+    async fn spend_derivation_prefix_for(
+        &self,
+        derivation_prefix: &str,
+        txid: &str,
+        attempt: &AttemptToken,
+    ) -> Result<PrefixSpend> {
+        let _ = attempt;
+        self.spend_derivation_prefix(derivation_prefix, txid).await
+    }
+
+    /// [`release_derivation_prefix`](Self::release_derivation_prefix) by the
+    /// attempt that took the prefix as `attempt`
+    /// ([`spend_derivation_prefix_for`](Self::spend_derivation_prefix_for)):
+    /// `true` only when that attempt holds the prefix now. A release that
+    /// comes after another attempt's re-take frees nothing (`false`).
+    async fn release_derivation_prefix_for(
+        &self,
+        derivation_prefix: &str,
+        txid: &str,
+        attempt: &AttemptToken,
+    ) -> Result<bool> {
+        let _ = attempt;
+        self.release_derivation_prefix(derivation_prefix, txid)
+            .await
+    }
 }
 
 /// What [`PaymentStorage::spend_derivation_prefix`] found.
@@ -130,8 +169,8 @@ pub enum PrefixSpend {
     /// `ERR_PAYMENT_REPLAYED`, "This payment was already used.".
     SameTransaction,
     /// Already spent by another transaction. The Axum gate answers 400
-    /// `ERR_INVALID_DERIVATION_PREFIX`: this payment was not taken, and its
-    /// payer asks for a new challenge.
+    /// `ERR_INVALID_DERIVATION_PREFIX`: this payment was not taken, and it is
+    /// the host's to settle or return.
     OtherTransaction,
     /// Never recorded, past its window, or spent where the store keeps no
     /// transaction. The Axum gate answers 409 `ERR_PAYMENT_REPLAYED`.
@@ -272,7 +311,8 @@ pub fn parse_payment_header(header_value: &str) -> Result<BsvPayment> {
 // it is re-exported here so `payment::` paths keep naming it.
 pub use crate::payment_core::{
     brc29_locking_script, header_service_url, verify_payment, verify_payment_async,
-    verify_payment_output_only, verify_payment_output_only_async, AsyncByteSource,
+    verify_payment_async_with_bytes_limit, verify_payment_output_only,
+    verify_payment_output_only_async, verify_payment_with_bytes_limit, AsyncByteSource,
     HeaderLookupError, HeaderService, Kind, PaymentToVerify, PaymentVerdict, Reason, SpendRefusal,
     UnverifiableReason, BRC29_PROTOCOL_NAME, DEFAULT_PAYMENT_BYTES_LIMIT, ERR_PAYMENT_SIZE,
 };
@@ -286,9 +326,9 @@ impl UnverifiableReason {
     /// The description is the reason's text: "Not judged: this payment is
     /// {size} bytes, and this host reads at most {budget} bytes of a payment:
     /// a bound of this host, not a rule of the chain, and no verdict on the
-    /// payment. Pay with other coins. If this payment's size is unconfirmed
-    /// ancestry, it will be smaller after the next block." (With the size not
-    /// known: "this payment is more than {budget} bytes, the most this host
+    /// payment. Present the same payment again after the next block: if its
+    /// size is unconfirmed ancestry, it will be smaller. Do not pay a second
+    /// time for it." (With the size not known: "this payment is more than {budget} bytes, the most this host
     /// reads of a payment".)
     pub fn size_decline_body(&self) -> Option<serde_json::Value> {
         let UnverifiableReason::SizeNotJudged { size, budget } = self else {
@@ -576,7 +616,7 @@ mod tests {
             known.size_decline_body().unwrap(),
             serde_json::json!({
                 "code": "ERR_PAYMENT_SIZE",
-                "description": "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.",
+                "description": "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present the same payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.",
                 "budget": 614_400,
                 "size": 614_401,
             })
@@ -589,7 +629,7 @@ mod tests {
             unknown.size_decline_body().unwrap(),
             serde_json::json!({
                 "code": "ERR_PAYMENT_SIZE",
-                "description": "Not judged: this payment is more than 614400 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.",
+                "description": "Not judged: this payment is more than 614400 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present the same payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it.",
                 "budget": 614_400,
             })
         );

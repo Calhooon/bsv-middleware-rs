@@ -1,6 +1,8 @@
 //! The payment door reads the P0-5 deep chain in time linear in its links
 //! (bsv-stack-lean, the no-limits program, NL-5; the Lean's `work_linear`).
-//! The memory of the same readings is `tests/payment_flat_memory.rs`.
+//! The memory of the same readings is `tests/payment_flat_memory.rs`. The
+//! deepest is past the figure a door reads unless a host names another, so
+//! the host here names one.
 
 mod support {
     pub mod beef_chain;
@@ -10,12 +12,15 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use bsv_middleware_rs::{
-    verify_payment, verify_payment_output_only, HeaderLookupError, HeaderService, PaymentToVerify,
-    PaymentVerdict,
+    verify_payment_output_only, verify_payment_with_bytes_limit, HeaderLookupError, HeaderService,
+    PaymentToVerify, PaymentVerdict,
 };
 use bsv_rs::transaction::verify_stream;
 use std::collections::HashMap;
 use support::beef_chain::{funding_root, ChainSource, HEIGHT, OP_TRUE, SATS};
+
+/// The figure this host reads a payment to: past the deepest chain's 6.2 MB.
+const FIGURE: usize = 8_000_000;
 
 const PAYMENT: PaymentToVerify<'static> = PaymentToVerify {
     output_index: 0,
@@ -54,7 +59,8 @@ async fn the_door_reads_the_deep_chain_in_linear_time() {
         let sdk = started.elapsed();
 
         let started = Instant::now();
-        let verdict = verify_payment(&PAYMENT, ChainSource::new(n), Some(&headers))
+        let chain = ChainSource::new(n).atomic();
+        let verdict = verify_payment_with_bytes_limit(&PAYMENT, chain, Some(&headers), FIGURE)
             .await
             .unwrap();
         let door = started.elapsed();

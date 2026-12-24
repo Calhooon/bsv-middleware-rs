@@ -1,6 +1,6 @@
 //! The boundary the core crate moves along: `src/payment_core.rs` (outside its
-//! tests) names no runtime and nothing else in this crate, so publishing
-//! `bsv-middleware-core` replaces it with a re-export.
+//! tests) names no runtime and nothing else in this crate. The check itself is
+//! `bsv-middleware-core`'s.
 
 const CORE: &str = include_str!("../src/payment_core.rs");
 
@@ -20,10 +20,15 @@ fn the_core_module_names_no_runtime_and_nothing_of_this_crate() {
     let uses: Vec<&str> = body.lines().filter(|l| l.starts_with("use ")).collect();
     for line in &uses {
         assert!(
-            ["use async_trait::", "use bsv_rs::", "use std::"]
-                .iter()
-                .any(|ok| line.starts_with(ok)),
-            "payment_core imports outside bsv-rs, async-trait and std: {line}"
+            [
+                "use async_trait::",
+                "use bsv_middleware_core",
+                "use bsv_rs::",
+                "use std::"
+            ]
+            .iter()
+            .any(|ok| line.starts_with(ok)),
+            "payment_core imports outside the core, bsv-rs, async-trait and std: {line}"
         );
     }
     assert!(!uses.is_empty());

@@ -23,6 +23,10 @@
 //! (`Unverifiable` on the payer's side, no fields), which is what this crate
 //! answers.
 //!
+//! A payment is Atomic BEEF: a case is presented by the vectors' one rule, the
+//! four bytes `01 01 01 01`, the case's `transaction.txid` with its 32 bytes
+//! reversed, and the case's `transaction.beef_hex` unchanged ([`presented`]).
+//!
 //! `Unverifiable` is one word in two classes, by its reason's side: a reason
 //! on the server's side (a header lookup that failed) carries the height and
 //! is 5xx; a reason on the payer's side carries no fields and is 4xx. Each
@@ -150,6 +154,18 @@ impl HeaderService for VectorHeaders {
     }
 }
 
+/// A case's transaction as a payment: Atomic BEEF naming the case's txid,
+/// over the case's own bytes.
+fn presented(transaction: &Value) -> Vec<u8> {
+    let mut txid = hex::decode(transaction["txid"].as_str().unwrap()).unwrap();
+    assert_eq!(txid.len(), 32);
+    txid.reverse();
+    let mut bytes = vec![1, 1, 1, 1];
+    bytes.extend(txid);
+    bytes.extend(hex::decode(transaction["beef_hex"].as_str().unwrap()).unwrap());
+    bytes
+}
+
 async fn run_case(case: &Value) -> Observed {
     let s = |k: &str| case[k].as_str().unwrap().to_string();
     let name = s("name");
@@ -173,7 +189,7 @@ async fn run_case(case: &Value) -> Observed {
         s("expected_locking_script"),
         "{name}: derivation"
     );
-    let tx = hex::decode(case["transaction"]["beef_hex"].as_str().unwrap()).unwrap();
+    let tx = presented(&case["transaction"]);
     let payment = PaymentToVerify {
         output_index: case["output_index"].as_u64().unwrap() as u32,
         expected_script: &script,

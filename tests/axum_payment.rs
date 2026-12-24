@@ -22,7 +22,7 @@ use bsv_middleware_rs::payment::{
 };
 use bsv_middleware_rs::payment_core::{UnverifiableReason, BRC29_PROTOCOL_NAME};
 use bsv_middleware_rs::{
-    AuthContext, HeaderLookupError, HeaderService, PaymentStorage, PrefixSpend,
+    AttemptToken, AuthContext, HeaderLookupError, HeaderService, PaymentStorage, PrefixSpend,
 };
 use bsv_rs::primitives::{sha256d, to_var_int, PrivateKey, PublicKey};
 use bsv_rs::script::LockingScript;
@@ -346,7 +346,7 @@ impl HeaderService for Roots {
 
 /// One prefix, two transactions. The first is served; the second is 400
 /// `ERR_INVALID_DERIVATION_PREFIX` (the prefix pays once, and this payment
-/// was not taken: ask for a new challenge); the first again is the
+/// was not taken and is the host's to settle); the first again is the
 /// reference's 409 `ERR_PAYMENT_REPLAYED`, "This payment was already
 /// used."; no challenge, and the handler (the wallet's caller) runs once.
 #[tokio::test]
@@ -374,7 +374,7 @@ async fn another_transaction_under_a_spent_prefix_is_400_and_the_same_payment_ag
     );
     assert_eq!(
         body["description"],
-        "The derivation prefix was already used by another transaction (BRC-105: each prefix pays once). Nothing was internalized; request a fresh challenge."
+        "The derivation prefix was already used by another transaction (BRC-105: each prefix pays once). Nothing was internalized. Do not pay a second time for it: this payment is the host's to settle or return."
     );
     let (status, response, body) =
         send(&app, Some(&sender), Some(payment_header(&prefix, &t1))).await;
@@ -1016,14 +1016,14 @@ fn size_decline(size: Option<usize>, budget: usize) -> Value {
             "budget": budget,
             "size": size,
             "description": format!(
-                "Not judged: this payment is {size} bytes, and this host reads at most {budget} bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
+                "Not judged: this payment is {size} bytes, and this host reads at most {budget} bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present the same payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it."
             ),
         }),
         None => json!({
             "code": "ERR_PAYMENT_SIZE",
             "budget": budget,
             "description": format!(
-                "Not judged: this payment is more than {budget} bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
+                "Not judged: this payment is more than {budget} bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Present the same payment again after the next block: if its size is unconfirmed ancestry, it will be smaller. Do not pay a second time for it."
             ),
         }),
     }
@@ -1452,7 +1452,7 @@ async fn a_time_lock_is_503_when_the_tip_cannot_be_read_and_422_when_none_is_nam
             "ERR_HEADER_SERVICE_UNAVAILABLE",
         ),
         (
-            Arc::new(StubHeaders(Ok(root), Mutex::new(Vec::new()))),
+            Arc::new(StubHeaders(Ok(root.clone()), Mutex::new(Vec::new()))),
             StatusCode::UNPROCESSABLE_ENTITY,
             "ERR_PAYMENT_NOT_JUDGED",
         ),
@@ -1473,7 +1473,7 @@ async fn a_time_lock_is_503_when_the_tip_cannot_be_read_and_422_when_none_is_nam
     }
     // The 503 is meant to be retried, the prefix kept.
     issued(prefix.clone());
-    let app = app(Some(Arc::new(TipFails(String::new()))));
+    let app = app(Some(Arc::new(TipFails(root))));
     let (status, response, body) = send_with_body(
         &app,
         Some(&identity(SENDER_KEY)),
@@ -2160,7 +2160,7 @@ async fn a_payment_the_wallet_did_not_take_as_new_names_its_four_members_and_one
 // ---- a payment presented again after its wallet call ended in an error ----
 
 /// The sentence of every wallet error, on a first attempt and on a re-take.
-const WALLET_ERROR_FIRST: &str = "The payment could not be accepted. Nothing was served. Present this same payment once more; if it is refused, ask for a new challenge and pay with a new transaction. The payment already sent is the host's to settle or return.";
+const WALLET_ERROR_FIRST: &str = "The payment could not be accepted. Nothing was served. Present this same payment again; do not pay a second time for it. If it is refused again, it is the host's to settle or return.";
 
 /// A router over `store` (the shared store when `None`) whose handler's
 /// wallet call ends in an error on its first `errors` calls and answers
@@ -2525,4 +2525,104 @@ async fn the_memory_store_releases_a_prefix_to_its_own_transaction_after_each_ta
         );
     }
     assert!(!store.release_derivation_prefix("p", &b).await.unwrap());
+}
+
+/// A release frees the hold of the attempt it names and no other: once
+/// another attempt has re-taken the prefix, the earlier attempt's release,
+/// presented again, frees nothing.
+#[tokio::test]
+async fn a_release_frees_its_own_attempts_hold_alone() {
+    let store = MemoryPaymentStorage::default();
+    let txid = "aa".repeat(32);
+    let (first, second) = (
+        AttemptToken::random().unwrap(),
+        AttemptToken::random().unwrap(),
+    );
+    store.store_derivation_prefix("p", 3600).await.unwrap();
+    let take = |attempt| store.spend_derivation_prefix_for("p", &txid, attempt);
+    let release = |attempt| store.release_derivation_prefix_for("p", &txid, attempt);
+    assert_eq!(take(&first).await.unwrap(), PrefixSpend::Spent);
+    assert!(!release(&second).await.unwrap(), "another attempt's hold");
+    assert!(release(&first).await.unwrap());
+    assert_eq!(take(&second).await.unwrap(), PrefixSpend::Retaken);
+    // The first attempt's release again, marked or not: the re-take stands.
+    assert!(!release(&first).await.unwrap());
+    assert!(!store.release_derivation_prefix("p", &txid).await.unwrap());
+    let third = AttemptToken::random().unwrap();
+    assert_eq!(take(&third).await.unwrap(), PrefixSpend::SameTransaction);
+    // Its own attempt still releases it.
+    assert!(release(&second).await.unwrap());
+    assert_eq!(take(&third).await.unwrap(), PrefixSpend::Retaken);
+}
+
+/// A store with the methods it had before the marked ones answers through
+/// them: the provided methods call the two it has, by prefix and transaction.
+#[tokio::test]
+async fn a_store_without_the_marked_methods_is_called_by_the_ones_it_has() {
+    #[derive(Default)]
+    struct Old(Mutex<Vec<String>>);
+    #[async_trait]
+    impl PaymentStorage for Old {
+        async fn get_payment(
+            &self,
+            _: &str,
+            _: u32,
+        ) -> bsv_middleware_rs::Result<Option<bsv_middleware_rs::StoredPayment>> {
+            Ok(None)
+        }
+        async fn payment_exists(&self, _: &str, _: u32) -> bsv_middleware_rs::Result<bool> {
+            Ok(false)
+        }
+        async fn store_payment(
+            &self,
+            _: &bsv_middleware_rs::StoredPayment,
+        ) -> bsv_middleware_rs::Result<()> {
+            Ok(())
+        }
+        async fn mark_spent(&self, _: &str, _: u32) -> bsv_middleware_rs::Result<()> {
+            Ok(())
+        }
+        async fn store_derivation_prefix(&self, _: &str, _: u64) -> bsv_middleware_rs::Result<()> {
+            Ok(())
+        }
+        async fn consume_derivation_prefix(&self, _: &str) -> bsv_middleware_rs::Result<bool> {
+            Ok(false)
+        }
+        async fn spend_derivation_prefix(
+            &self,
+            prefix: &str,
+            txid: &str,
+        ) -> bsv_middleware_rs::Result<PrefixSpend> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("spend {prefix} {txid}"));
+            Ok(PrefixSpend::Retaken)
+        }
+        async fn release_derivation_prefix(
+            &self,
+            prefix: &str,
+            txid: &str,
+        ) -> bsv_middleware_rs::Result<bool> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("release {prefix} {txid}"));
+            Ok(true)
+        }
+    }
+    let store = Old::default();
+    let attempt = AttemptToken::random().unwrap();
+    assert_eq!(
+        store
+            .spend_derivation_prefix_for("p", "t", &attempt)
+            .await
+            .unwrap(),
+        PrefixSpend::Retaken
+    );
+    assert!(store
+        .release_derivation_prefix_for("p", "t", &attempt)
+        .await
+        .unwrap());
+    assert_eq!(*store.0.lock().unwrap(), ["spend p t", "release p t"]);
 }

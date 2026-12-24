@@ -36,9 +36,10 @@
 //! Answers the reference has none for are this crate's own, listed in
 //! `docs/REFERENCE-DIFFERENCES.md`: a payment that pays the wrong key or
 //! fails its checks is 400 `ERR_INVALID_PAYMENT`; another transaction under
-//! a spent prefix is 400 `ERR_INVALID_DERIVATION_PREFIX`; a spend declined at
-//! a bound of this host ([`UnverifiableReason::is_decline`]) is 422
-//! `ERR_PAYMENT_NOT_JUDGED`, no verdict on the payment; a header service
+//! a spent prefix is 400 `ERR_INVALID_DERIVATION_PREFIX`; a spend not judged
+//! ([`UnverifiableReason::is_decline`]: a bound of this host, or a coin whose
+//! era the payment does not settle) is 422 `ERR_PAYMENT_NOT_JUDGED`, no
+//! verdict on the payment, its body naming the `cause`; a header service
 //! that cannot answer is 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, retryable;
 //! no header service is 500 `ERR_PAYMENT_INTERNAL`.
 //!
@@ -71,12 +72,12 @@
 //! carries one [`PaymentLogLine`] in its extensions for the host's log
 //! (`payment.wallet_rejected` and `payment.wallet_error`, each with the
 //! four; the second also with the wallet's text, which the body never
-//! carries), and no `x-bsv-payment-satoshis-paid`. Before it is judged, the payment is
-//! re-formed as the reference re-forms it for its wallet (`index.ts:114-118`):
-//! the declared payment with its own dependency closure alone, as Atomic
-//! BEEF; an entry of the BEEF sent that the payment does not depend on is
-//! neither judged nor passed on. The handler receives those bytes. A BEEF
-//! that does not parse whole is judged as sent, and refused.
+//! carries), and no `x-bsv-payment-satoshis-paid`. A payment is judged, and
+//! handed to the handler, as the bytes the payer sent. A BEEF whose one
+//! fault is an entry the payment does not depend on is re-formed as the
+//! reference re-forms it for its wallet (`index.ts:114-118`), the declared
+//! payment with its own dependency closure alone, and those bytes are judged
+//! and handed on.
 //!
 //! # One payment per derivation prefix
 //!
@@ -85,11 +86,11 @@
 //! issues in its [`PaymentStorage`] for the store's TTL (the prefix's window)
 //! and spends it for the payment's txid when a payment under it is
 //! verified, before the handler runs
-//! ([`PaymentStorage::spend_derivation_prefix`]). The same payment presented
+//! ([`PaymentStorage::spend_derivation_prefix_for`]). The same payment presented
 //! again is refused 409 `ERR_PAYMENT_REPLAYED`, the reference's answer
 //! (`index.ts:333-336`); another transaction under a spent prefix is 400
-//! `ERR_INVALID_DERIVATION_PREFIX` (this payment was not taken: ask for a
-//! new challenge); a prefix past its window, one the store never recorded,
+//! `ERR_INVALID_DERIVATION_PREFIX` (this payment was not taken, and is the
+//! host's to settle or return); a prefix past its window, one the store never recorded,
 //! or a spent prefix at a store that keeps no transaction per prefix is 409
 //! `ERR_PAYMENT_REPLAYED`. None reaches the handler or its wallet, but for
 //! the one re-take below. The reference checks the prefix by its HMAC alone
@@ -100,7 +101,10 @@
 //!
 //! Each time the handler answers [`VerifiedPayment::wallet_error_response`],
 //! the gate releases the payment's prefix back to that payment's transaction
-//! ([`PaymentStorage::release_derivation_prefix`]). The same payment
+//! ([`PaymentStorage::release_derivation_prefix_for`]). Each attempt spends
+//! or re-takes the prefix under a mark of its own
+//! ([`PaymentStorage::spend_derivation_prefix_for`]), and its release frees
+//! that attempt's hold alone. The same payment
 //! presented again within the prefix's window reaches the handler once
 //! more, with [`VerifiedPayment::retaken`] set (the store answered
 //! [`PrefixSpend::Retaken`]). On a re-take the handler serves a wallet
@@ -125,7 +129,9 @@
 //! exactly (one re-take per release, under concurrent calls;
 //! [`MemoryPaymentStorage`] does), and every gate that shares a wallet
 //! identity uses one store. A store that keeps the provided
-//! `release_derivation_prefix` releases nothing: the payment presented
+//! `spend_derivation_prefix_for` and `release_derivation_prefix_for` frees by
+//! prefix and transaction, without the attempt's mark. A store that keeps the
+//! provided `release_derivation_prefix` too releases nothing: the payment presented
 //! again is 409 `ERR_PAYMENT_REPLAYED` before the handler, and its
 //! [`PaymentLogLine`] names it for the host to settle. A release that does
 //! not happen is noted on the wallet error's [`PaymentLogLine`].
@@ -214,20 +220,21 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use bsv_middleware_core::SliceSource;
 use bsv_rs::primitives::PublicKey;
-use bsv_rs::transaction::{Beef, ATOMIC_BEEF};
+use bsv_rs::transaction::{Beef, Kind, ATOMIC_BEEF};
 use bsv_rs::wallet::ProtoWallet;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::error::Result as StoreResult;
 use crate::payment::{
     build_402_headers, create_derivation_prefix, payment_headers, verify_derivation_prefix,
-    PaymentStorage, PrefixSpend,
+    AttemptToken, PaymentStorage, PrefixSpend,
 };
 use crate::payment_core::{
-    brc29_locking_script, read_at_most, verify_payment, AsyncByteSource, HeaderService,
-    PaymentToVerify, PaymentVerdict, UnverifiableReason,
+    brc29_locking_script, judge, read_at_most, AsyncByteSource, HeaderService, Judged,
+    PaymentToVerify, PaymentVerdict, UnverifiableReason, NOT_ATOMIC,
 };
 pub use crate::payment_core::{DEFAULT_PAYMENT_BYTES_LIMIT, ERR_PAYMENT_SIZE};
 use crate::types::{AuthContext, StoredPayment};
@@ -292,6 +299,10 @@ pub struct PaymentGate {
     prefixes: Arc<dyn PaymentStorage>,
     prefix_ttl_seconds: u64,
     payment_bytes_limit: usize,
+    /// The script a payment must pay in place of the one derived: the core's
+    /// kit fixes the script its payments pay, which no issued prefix derives.
+    #[cfg(test)]
+    expected: Option<Vec<u8>>,
 }
 
 impl PaymentGate {
@@ -312,13 +323,19 @@ impl PaymentGate {
             prefixes: Arc::new(MemoryPaymentStorage::default()),
             prefix_ttl_seconds: DEFAULT_PREFIX_TTL_SECONDS,
             payment_bytes_limit: DEFAULT_PAYMENT_BYTES_LIMIT,
+            #[cfg(test)]
+            expected: None,
         }
     }
 
     /// The most the gate reads of a payment, in bytes, in the header or the
     /// body ([`DEFAULT_PAYMENT_BYTES_LIMIT`] unless named here). A larger
     /// payment is refused before any of it is parsed or verified: 413
-    /// [`ERR_PAYMENT_SIZE`], no verdict on the payment.
+    /// [`ERR_PAYMENT_SIZE`], no verdict on the payment. The check's working
+    /// memory is a multiple of the payment's bytes
+    /// ([`verify_payment_with_bytes_limit`](crate::verify_payment_with_bytes_limit)
+    /// gives the measure): a host that names a larger figure sizes its memory
+    /// by it.
     pub fn with_payment_bytes_limit(mut self, bytes: usize) -> Self {
         self.payment_bytes_limit = bytes;
         self
@@ -338,19 +355,80 @@ impl PaymentGate {
 #[derive(Default)]
 pub struct MemoryPaymentStorage {
     prefixes: Mutex<HashMap<String, Instant>>,
-    /// Each spent prefix: the transaction that spent it, its window's end,
-    /// and where it stands in its one release.
-    spent: Mutex<HashMap<String, (String, Instant, Release)>>,
+    /// Each spent prefix, for the rest of its window.
+    spent: Mutex<HashMap<String, Spent>>,
     payments: Mutex<HashMap<(String, u32), StoredPayment>>,
 }
 
-/// Where a spent prefix stands: held by its transaction, released back to
-/// it, or taken again by it (and released again after each wallet error).
+/// A spent prefix: the transaction that spent it, its window's end, and who
+/// holds it.
+struct Spent {
+    txid: String,
+    expires: Instant,
+    hold: Hold,
+}
+
+/// Who holds a spent prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Release {
-    Held,
+enum Hold {
+    /// The attempt that spent or re-took it, by its mark; `None` for one
+    /// that gave none ([`PaymentStorage::spend_derivation_prefix`]).
+    By(Option<AttemptToken>),
+    /// No attempt: released back to its transaction.
     Released,
-    Retaken,
+}
+
+impl MemoryPaymentStorage {
+    /// Spends the prefix for `txid`, or re-takes it once released to `txid`,
+    /// held by `attempt`: one step, under the store's locks.
+    fn take(
+        &self,
+        derivation_prefix: &str,
+        txid: &str,
+        attempt: Option<AttemptToken>,
+    ) -> PrefixSpend {
+        let now = Instant::now();
+        let mut prefixes = self.prefixes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spent = self.spent.lock().unwrap_or_else(|e| e.into_inner());
+        spent.retain(|_, s| s.expires > now);
+        if let Some(expires) = prefixes.remove(derivation_prefix) {
+            if expires > now {
+                spent.insert(
+                    derivation_prefix.to_string(),
+                    Spent {
+                        txid: txid.to_string(),
+                        expires,
+                        hold: Hold::By(attempt),
+                    },
+                );
+                return PrefixSpend::Spent;
+            }
+        }
+        match spent.get_mut(derivation_prefix) {
+            Some(s) if s.txid != txid => PrefixSpend::OtherTransaction,
+            Some(s) if s.hold == Hold::Released => {
+                s.hold = Hold::By(attempt);
+                PrefixSpend::Retaken
+            }
+            Some(_) => PrefixSpend::SameTransaction,
+            None => PrefixSpend::Refused,
+        }
+    }
+
+    /// Releases the prefix to `txid` when `attempt` holds it for `txid`,
+    /// within its window; any other hold stands.
+    fn release(&self, derivation_prefix: &str, txid: &str, attempt: Option<AttemptToken>) -> bool {
+        let now = Instant::now();
+        let mut spent = self.spent.lock().unwrap_or_else(|e| e.into_inner());
+        spent.retain(|_, s| s.expires > now);
+        match spent.get_mut(derivation_prefix) {
+            Some(s) if s.txid == txid && s.hold == Hold::By(attempt) => {
+                s.hold = Hold::Released;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 #[async_trait]
@@ -410,51 +488,37 @@ impl PaymentStorage for MemoryPaymentStorage {
         derivation_prefix: &str,
         txid: &str,
     ) -> StoreResult<PrefixSpend> {
-        let now = Instant::now();
-        let mut prefixes = self.prefixes.lock().unwrap_or_else(|e| e.into_inner());
-        let mut spent = self.spent.lock().unwrap_or_else(|e| e.into_inner());
-        spent.retain(|_, (_, expires, _)| *expires > now);
-        if let Some(expires) = prefixes.remove(derivation_prefix) {
-            if expires > now {
-                spent.insert(
-                    derivation_prefix.to_string(),
-                    (txid.to_string(), expires, Release::Held),
-                );
-                return Ok(PrefixSpend::Spent);
-            }
-        }
-        Ok(match spent.get_mut(derivation_prefix) {
-            Some((spent_by, _, release)) if spent_by == txid => {
-                if *release == Release::Released {
-                    *release = Release::Retaken;
-                    PrefixSpend::Retaken
-                } else {
-                    PrefixSpend::SameTransaction
-                }
-            }
-            Some(_) => PrefixSpend::OtherTransaction,
-            None => PrefixSpend::Refused,
-        })
+        Ok(self.take(derivation_prefix, txid, None))
     }
 
     /// Releases the prefix to `txid` when `txid` spent it, within its
-    /// window, and holds it now (after its spend or a re-take), not
-    /// released already.
+    /// window, and an attempt that gave no mark holds it now. A hold taken
+    /// under a mark is freed by that attempt alone
+    /// ([`release_derivation_prefix_for`](PaymentStorage::release_derivation_prefix_for)).
     async fn release_derivation_prefix(
         &self,
         derivation_prefix: &str,
         txid: &str,
     ) -> StoreResult<bool> {
-        let now = Instant::now();
-        let mut spent = self.spent.lock().unwrap_or_else(|e| e.into_inner());
-        spent.retain(|_, (_, expires, _)| *expires > now);
-        Ok(match spent.get_mut(derivation_prefix) {
-            Some((spent_by, _, release)) if spent_by == txid && *release != Release::Released => {
-                *release = Release::Released;
-                true
-            }
-            _ => false,
-        })
+        Ok(self.release(derivation_prefix, txid, None))
+    }
+
+    async fn spend_derivation_prefix_for(
+        &self,
+        derivation_prefix: &str,
+        txid: &str,
+        attempt: &AttemptToken,
+    ) -> StoreResult<PrefixSpend> {
+        Ok(self.take(derivation_prefix, txid, Some(*attempt)))
+    }
+
+    async fn release_derivation_prefix_for(
+        &self,
+        derivation_prefix: &str,
+        txid: &str,
+        attempt: &AttemptToken,
+    ) -> StoreResult<bool> {
+        Ok(self.release(derivation_prefix, txid, Some(*attempt)))
     }
 }
 
@@ -464,9 +528,11 @@ impl PaymentStorage for MemoryPaymentStorage {
 pub struct VerifiedPayment {
     /// Satoshis read from the paying output (at least the price).
     pub satoshis_paid: u64,
-    /// The payment as Atomic BEEF, to internalize: the transaction the
-    /// Atomic prefix sent names, with its own dependency closure alone (the
-    /// reference's re-forming, `index.ts:114-117`).
+    /// The payment as Atomic BEEF, to internalize: the bytes the check
+    /// judged. They are the payment as the payer sent it, or, where the
+    /// bundle carried a transaction the payment does not rest on, the
+    /// transaction the Atomic prefix names with its own dependency closure
+    /// alone (the reference's re-forming, `index.ts:114-117`).
     pub transaction: Vec<u8>,
     /// The output that pays ([`PAYMENT_OUTPUT_INDEX`]).
     pub output_index: u32,
@@ -504,7 +570,7 @@ struct WalletErrorAnswer;
 
 /// The description of a wallet call that ended in an error, on every
 /// attempt: the crate's own.
-const WALLET_ERROR: &str = "The payment could not be accepted. Nothing was served. Present this same payment once more; if it is refused, ask for a new challenge and pay with a new transaction. The payment already sent is the host's to settle or return.";
+const WALLET_ERROR: &str = "The payment could not be accepted. Nothing was served. Present this same payment again; do not pay a second time for it. If it is refused again, it is the host's to settle or return.";
 
 /// The description of a payment the wallet did not take as new.
 const NOT_NEWLY_ACCEPTED: &str = "This payment was not newly accepted. Nothing was served for it and no new payment is asked for: the payment named here is the host's to settle or return by hand.";
@@ -521,8 +587,7 @@ impl VerifiedPayment {
     /// `index.ts:348-351`) with this crate's fixed sentence. The gate then
     /// releases the payment's prefix back to it, on every attempt, a
     /// re-take ([`retaken`](Self::retaken)) included, and the sentence tells
-    /// the payer to present the same payment once more, and to ask for a new
-    /// challenge if it is refused. Answer it only for the wallet call's
+    /// the payer to present the same payment again. Answer it only for the wallet call's
     /// error, before any paid work and with nothing served. The wallet's
     /// text is never in the body: it is in the response's
     /// [`PaymentLogLine`], `payment.wallet_error txid=<txid>
@@ -644,6 +709,8 @@ pub async fn require_payment(
             )
         }
     };
+    #[cfg(test)]
+    let expected_script = gate.expected.clone().unwrap_or(expected_script);
     let to_verify = PaymentToVerify {
         output_index: PAYMENT_OUTPUT_INDEX,
         expected_script: &expected_script,
@@ -658,7 +725,7 @@ pub async fn require_payment(
         );
     };
     let budget = gate.payment_bytes_limit;
-    let (read, transaction) = match &payment.transaction {
+    let sent = match &payment.transaction {
         // The reference's transport: the transaction in the header, counted
         // from its text's length before any of it is decoded.
         Some(encoded) => {
@@ -672,12 +739,7 @@ pub async fn require_payment(
             let Ok(transaction) = STANDARD.decode(encoded) else {
                 return malformed();
             };
-            if !is_atomic(&transaction) {
-                return not_atomic();
-            }
-            let transaction = atomic_closure(&transaction).unwrap_or(transaction);
-            let read = verify_payment(&to_verify, &transaction[..], Some(headers)).await;
-            (read, transaction)
+            transaction
         }
         // The body transport: the body is the transaction, read to its end,
         // at most the figure, before any of it is parsed.
@@ -694,100 +756,66 @@ pub async fn require_payment(
                 Err(_) => return unreadable_body(),
             };
             request = Request::from_parts(parts, Body::empty());
-            if !is_atomic(&transaction) {
-                return not_atomic();
-            }
-            let transaction = atomic_closure(&transaction).unwrap_or(transaction);
-            let read = verify_payment(&to_verify, &transaction[..], Some(headers)).await;
-            (read, transaction)
+            transaction
         }
     };
-    // The source failed (a body cut off in flight): no verdict on the payment.
-    let Ok(verdict) = read else {
+    if !is_atomic(&sent) {
+        return not_atomic();
+    }
+    // Judged, and handed on, as sent.
+    let mut transaction = sent;
+    let mut judged = judge(
+        &to_verify,
+        &mut SliceSource::new(&transaction),
+        headers,
+        budget,
+    )
+    .await;
+    // The bundle carries a transaction the payment does not depend on (its
+    // structure's refusal, before any header is asked): the payment's own
+    // closure is judged, and handed on, alone.
+    if let Ok(Judged::Refused {
+        verdict:
+            PaymentVerdict::Unverifiable(UnverifiableReason::InvalidBeef {
+                kind: Kind::UnrelatedTransaction,
+                ..
+            }),
+        ..
+    }) = &judged
+    {
+        if let Some(closure) = atomic_closure(&transaction) {
+            transaction = closure;
+            // The payment sent was within the figure; re-formed, it is
+            // judged whole.
+            judged = judge(
+                &to_verify,
+                &mut SliceSource::new(&transaction),
+                headers,
+                budget.max(transaction.len()),
+            )
+            .await;
+        }
+    }
+    // An answer this crate does not read: no verdict on the payment.
+    let Ok(judged) = judged else {
         return unreadable_body();
     };
-    // The six words to HTTP, in one match.
-    let description = verdict.to_string();
-    let satoshis_paid = match verdict {
-        PaymentVerdict::Verified { satoshis } => satoshis,
-        // The reference's answer (`index.ts:479-487`), never a fresh 402:
-        // the client's payment is already sent.
-        PaymentVerdict::Underpaid { .. } | PaymentVerdict::WrongScript { .. } => {
-            return error(StatusCode::BAD_REQUEST, "ERR_INVALID_PAYMENT", &description)
-        }
-        PaymentVerdict::NoHeaderService => {
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "ERR_PAYMENT_INTERNAL",
-                &description,
-            )
-        }
-        PaymentVerdict::RootMismatch { .. } => {
-            return error(StatusCode::BAD_REQUEST, "ERR_INVALID_PAYMENT", &description)
-        }
-        // The door's own answers for a BEEF with no Atomic prefix: the
-        // transaction written last is the payment.
-        PaymentVerdict::Unverifiable(
-            ref reason @ UnverifiableReason::SubjectNotLast {
-                ref last,
-                ref spent_by,
-            },
-        ) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                axum::Json(json!({
-                    "status": "error",
-                    "code": "ERR_SUBJECT_NOT_LAST",
-                    "description": reason.to_string(),
-                    "last": last,
-                    "spentBy": spent_by,
-                })),
-            )
-                .into_response()
-        }
-        PaymentVerdict::Unverifiable(
-            ref why @ UnverifiableReason::SubjectNotDetermined {
-                ref last,
-                ref reason,
-            },
-        ) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                axum::Json(json!({
-                    "status": "error",
-                    "code": "ERR_SUBJECT_NOT_DETERMINED",
-                    "description": why.to_string(),
-                    "last": last,
-                    "reason": reason,
-                })),
-            )
-                .into_response()
-        }
-        // Not judged at a bound of this host (a declined spend, read by
-        // type): no verdict on the payment, and not the payer's fault.
-        PaymentVerdict::Unverifiable(reason) if reason.is_decline() => {
-            return error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "ERR_PAYMENT_NOT_JUDGED",
-                &description,
-            )
-        }
-        PaymentVerdict::Unverifiable(reason) if reason.is_server_side() => {
-            return retryable(
-                "ERR_HEADER_SERVICE_UNAVAILABLE",
-                &format!("{description} Retry the same payment."),
-            )
-        }
-        PaymentVerdict::Unverifiable(_) => {
-            return error(StatusCode::BAD_REQUEST, "ERR_INVALID_PAYMENT", &description)
-        }
+    // The transaction the check judged is the one its prefix is spent for.
+    let (satoshis_paid, txid) = match judged {
+        Judged::Taken { satoshis, txid } => (satoshis, txid),
+        Judged::Refused { verdict, node } => return refusal(&verdict, node),
     };
+    debug_assert_eq!(txid, atomic_txid(&transaction), "one subject");
     // BRC-105: the prefix pays once. Spent before the handler, so a second
     // payment under it never reaches the wallet.
-    let txid = atomic_txid(&transaction);
+    let Ok(attempt) = AttemptToken::random() else {
+        return unavailable(
+            "Payment processing is temporarily unavailable. Retry the same payment.",
+        );
+    };
     let retaken = match gate
         .prefixes
-        .spend_derivation_prefix(&payment.derivation_prefix, &txid)
+        .spend_derivation_prefix_for(&payment.derivation_prefix, &txid, &attempt)
         .await
     {
         Ok(PrefixSpend::Spent) => false,
@@ -805,7 +833,7 @@ pub async fn require_payment(
             return error(
                 StatusCode::BAD_REQUEST,
                 "ERR_INVALID_DERIVATION_PREFIX",
-                "The derivation prefix was already used by another transaction (BRC-105: each prefix pays once). Nothing was internalized; request a fresh challenge.",
+                "The derivation prefix was already used by another transaction (BRC-105: each prefix pays once). Nothing was internalized. Do not pay a second time for it: this payment is the host's to settle or return.",
             )
         }
         Ok(PrefixSpend::Refused) => {
@@ -848,7 +876,7 @@ pub async fn require_payment(
     {
         let note = match gate
             .prefixes
-            .release_derivation_prefix(&derivation_prefix, &txid)
+            .release_derivation_prefix_for(&derivation_prefix, &txid, &attempt)
             .await
         {
             Ok(true) => None,
@@ -870,6 +898,84 @@ pub async fn require_payment(
         );
     }
     response
+}
+
+/// The words that serve nothing, to HTTP, in one match. `node` is a spend's
+/// refusal in the wallet server's members, carried as the body's `data`; a
+/// payment not judged also names its `cause` beside the code.
+fn refusal(verdict: &PaymentVerdict, node: Option<Value>) -> Response {
+    let description = verdict.to_string();
+    let reason = match verdict {
+        PaymentVerdict::Unverifiable(reason) => reason,
+        PaymentVerdict::NoHeaderService => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ERR_PAYMENT_INTERNAL",
+                &description,
+            )
+        }
+        // The reference's answer (`index.ts:479-487`), never a fresh 402:
+        // the client's payment is already sent.
+        _ => return error(StatusCode::BAD_REQUEST, "ERR_INVALID_PAYMENT", &description),
+    };
+    match reason {
+        UnverifiableReason::SizeNotJudged { size, budget } => {
+            size_declined(*size, usize::try_from(*budget).unwrap_or(usize::MAX))
+        }
+        UnverifiableReason::NotAtomic => not_atomic(),
+        // The answers to a BEEF with no Atomic prefix, by its transaction
+        // written last.
+        UnverifiableReason::SubjectNotLast { last, spent_by } => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({
+                "status": "error",
+                "code": "ERR_SUBJECT_NOT_LAST",
+                "description": reason.to_string(),
+                "last": last,
+                "spentBy": spent_by,
+            })),
+        )
+            .into_response(),
+        UnverifiableReason::SubjectNotDetermined { last, reason: why } => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({
+                "status": "error",
+                "code": "ERR_SUBJECT_NOT_DETERMINED",
+                "description": reason.to_string(),
+                "last": last,
+                "reason": why,
+            })),
+        )
+            .into_response(),
+        // Not judged: no verdict on the payment, and not the payer's fault.
+        reason if reason.is_decline() => {
+            let mut body = json!({
+                "status": "error",
+                "code": "ERR_PAYMENT_NOT_JUDGED",
+                "description": description,
+            });
+            if let Some(node) = node {
+                body["cause"] = node["cause"].clone();
+                body["data"] = node;
+            }
+            (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(body)).into_response()
+        }
+        reason if reason.is_server_side() => retryable(
+            "ERR_HEADER_SERVICE_UNAVAILABLE",
+            &format!("{description} Retry the same payment."),
+        ),
+        _ => {
+            let mut body = json!({
+                "status": "error",
+                "code": "ERR_INVALID_PAYMENT",
+                "description": description,
+            });
+            if let Some(node) = node {
+                body["data"] = node;
+            }
+            (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
+        }
+    }
 }
 
 /// 402 with a fresh derivation prefix (`index.ts:187-214`), recorded in the
@@ -908,9 +1014,6 @@ async fn challenge(gate: &PaymentGate, code: &str, description: &str) -> Respons
     response
 }
 
-/// What the gate answers a payment with no Atomic prefix.
-const NOT_ATOMIC_DESCRIPTION: &str = "The payment transaction is not Atomic BEEF. Send the payment as Atomic BEEF (BRC-95): the prefix 01010101 and the payment's txid, then the BEEF of the payment and its ancestry, as a BRC-100 wallet's createAction returns it.";
-
 /// The bytes lead with an Atomic prefix: `01010101` and a txid.
 fn is_atomic(bytes: &[u8]) -> bool {
     bytes.len() >= 36 && bytes[..4] == ATOMIC_BEEF.to_le_bytes()
@@ -919,20 +1022,15 @@ fn is_atomic(bytes: &[u8]) -> bool {
 /// 400 `ERR_INVALID_PAYMENT`, the reference's answer to a transaction that
 /// is not Atomic BEEF (`index.ts:479-487`), saying what to send.
 fn not_atomic() -> Response {
-    error(
-        StatusCode::BAD_REQUEST,
-        "ERR_INVALID_PAYMENT",
-        NOT_ATOMIC_DESCRIPTION,
-    )
+    error(StatusCode::BAD_REQUEST, "ERR_INVALID_PAYMENT", NOT_ATOMIC)
 }
 
 /// The Atomic BEEF's subject with its own dependency closure alone, as the
-/// reference re-forms a payment (`Beef.toBinaryAtomic`, `index.ts:117`);
+/// reference re-forms a payment (`Beef.toBinaryAtomic`, `index.ts:117`).
 /// `None` for bytes that do not parse whole or name no subject they hold.
 fn atomic_closure(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut beef = Beef::from_binary(bytes).ok()?;
-    let subject = beef.atomic_txid?;
-    beef.to_binary_atomic(subject).ok()
+    beef.to_binary_atomic(beef.atomic_txid?).ok()
 }
 
 /// The bytes `encoded` decodes to as base64, counted from its length and
@@ -1073,3 +1171,6 @@ impl<S: Send + Sync> FromRequestParts<S> for VerifiedPayment {
             })
     }
 }
+
+#[cfg(test)]
+mod tests;

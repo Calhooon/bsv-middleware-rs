@@ -56,13 +56,17 @@ pub fn funding_root() -> Hash32 {
     sha256d(&funding())
 }
 
-/// The chain of `n` transactions as a BEEF V2, written as it is read.
+/// The chain of `n` transactions as a BEEF V2, written as it is read; under
+/// an Atomic prefix naming its last link where [`ChainSource::atomic`] wraps
+/// it.
 pub struct ChainSource {
     n: usize,
     output_padding: usize,
     /// The transactions written so far.
     written: usize,
     prev: Hash32,
+    /// The txid of the chain's last link, once it is written.
+    payment: Hash32,
     piece: Vec<u8>,
     at: usize,
     /// The bytes handed out.
@@ -94,6 +98,7 @@ impl ChainSource {
             output_padding,
             written: 0,
             prev: [0u8; 32],
+            payment: [0u8; 32],
             piece,
             at: 0,
             total: 0,
@@ -101,8 +106,24 @@ impl ChainSource {
         }
     }
 
-    /// The same chain with its last link written before the link it spends,
-    /// so the transaction written last is spent by the entry before it.
+    /// This chain under an Atomic prefix naming its last link: the chain is
+    /// walked once to learn that link's txid, then written from its start.
+    pub fn atomic(self) -> Self {
+        let mut walk = Self {
+            piece: Vec::new(),
+            ..self
+        };
+        while walk.next_piece() {}
+        let mut chain = Self::with_output_padding(self.n, self.output_padding);
+        chain.last_two_swapped = self.last_two_swapped;
+        let mut piece = vec![1, 1, 1, 1];
+        piece.extend_from_slice(&walk.payment);
+        piece.extend_from_slice(&chain.piece);
+        chain.piece = piece;
+        chain
+    }
+
+    /// The same chain with its last link written before the link it spends.
     pub fn with_last_two_swapped(n: usize) -> Self {
         assert!(n >= 3);
         Self {
@@ -130,6 +151,7 @@ impl ChainSource {
             self.piece.push(0);
             self.piece.extend_from_slice(&spent);
             self.prev = sha256d(&spent);
+            self.payment = sha256d(&last);
             self.written += 2;
             return true;
         } else {
@@ -149,6 +171,7 @@ impl ChainSource {
             raw
         };
         self.prev = sha256d(&raw);
+        self.payment = self.prev;
         self.piece.extend_from_slice(&raw);
         self.written += 1;
         true
