@@ -54,7 +54,7 @@ fn the_named_payment_is_judged_at_the_same_peak_wherever_it_is_written() {
     root.reverse();
     let headers = OneHeader(hex::encode(root));
     let n = 2_001;
-    let mut judge = |chain: ChainSource| {
+    let judge = |chain: ChainSource| {
         let chain = chain.atomic();
         let (heap, verdict) = peak(|| {
             runtime
