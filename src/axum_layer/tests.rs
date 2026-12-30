@@ -9,13 +9,13 @@ use crate::{ChainParams, ChainTip, HeaderLookupError};
 use axum::routing::post;
 use axum::Router;
 use bsv_middleware_core::conformance::payment::{
-    self, Case, Class, Spend, Tx, EVERY_FORM_SEED, MTP,
+    self, raw_tx, Case, Class, Spend, Tx, ANY_ERA, EVERY_FORM_SEED, MTP, NOW, PRICE, SATS,
 };
 use bsv_middleware_core::node_word;
 use bsv_middleware_core::{
     PaymentVerdict as Word, ReaderRefusal as Typed, TipAnswer, UnverifiableReason as Why,
 };
-use bsv_rs::primitives::PrivateKey;
+use bsv_rs::primitives::{sha256d, to_var_int, PrivateKey};
 use bsv_rs::script::NotJudgedCause;
 use bsv_rs::transaction::beef_stream::{MiningCheck, SpendRefusal};
 use bsv_rs::transaction::{Reason, Refusal};
@@ -122,6 +122,8 @@ fn class_of(status: StatusCode, body: &Value, received: Option<&VerifiedPayment>
                 Class::RootMismatch
             } else if description == NOT_ATOMIC {
                 Class::Other("NotAtomic".into())
+            } else if description.starts_with("payment cannot be verified: BEEF is invalid") {
+                Class::Other("InvalidBeef".into())
             } else {
                 Class::Other(description)
             }
@@ -567,4 +569,249 @@ async fn a_payment_not_judged_names_its_cause_in_the_body() {
     assert_eq!(body["data"]["cause"], "memoryBudget");
     assert_eq!(body["data"]["input"], 0);
     assert_eq!(body["data"]["txid"].as_str().unwrap().len(), 64);
+}
+
+// A payment beside an entry it does not rest on.
+
+/// The height of the first coin's proof below; each further proof is one
+/// block above the one before it.
+const COIN_AT: u32 = 950_000;
+
+/// A coin's transaction, its input from `outside` the payment: output 0
+/// holds `satoshis` under `lock`; output 1 is the one the extra entry spends.
+fn coin(outside: u8, satoshis: u64, lock: &[u8]) -> Vec<u8> {
+    let outputs = [(satoshis, lock.to_vec()), (0, ANY_ERA.to_vec())];
+    raw_tx(1, &[([outside; 32], 0, Vec::new())], &outputs)
+}
+
+/// A payment over output `vout` of each of `coins`.
+fn paying(coins: &[Vec<u8>], vout: u32) -> Vec<u8> {
+    let inputs: Vec<_> = coins
+        .iter()
+        .map(|coin| (sha256d(coin), vout, Vec::new()))
+        .collect();
+    raw_tx(1, &inputs, &[(PRICE, payment::server_script())])
+}
+
+/// A transaction's id as text.
+fn display(raw: &[u8]) -> String {
+    let mut id = sha256d(raw);
+    id.reverse();
+    hex::encode(id)
+}
+
+/// The Atomic BEEF of `payment` over its proven `coins`, at a host whose tip
+/// is `tip`. With `extra`, an entry the payment does not rest on is written
+/// ahead of it, a spend of the first coin's output 1, proven or not. Beside
+/// the case, the offset of the transaction ahead of the payment.
+fn bundle(coins: &[Vec<u8>], payment: &[u8], tip: u32, extra: Option<bool>) -> (Case, usize) {
+    let mut entries: Vec<_> = coins.iter().map(|coin| (coin.clone(), true)).collect();
+    if let Some(proven) = extra {
+        let input = (sha256d(&coins[0]), 1, Vec::new());
+        entries.push((raw_tx(1, &[input], &[(0, ANY_ERA.to_vec())]), proven));
+    }
+    let (mut bumps, mut roots, mut written) = (Vec::new(), Vec::new(), Vec::new());
+    let mut ahead = 0;
+    for (raw, proven) in &entries {
+        if *proven {
+            // A one-leaf BUMP, whose root is the transaction's id.
+            let height = COIN_AT + roots.len() as u32;
+            written.extend([1, roots.len() as u8]);
+            bumps.extend(to_var_int(u64::from(height)));
+            bumps.extend([1, 1, 0, 2]);
+            bumps.extend(sha256d(raw));
+            roots.push((height, display(raw)));
+        } else {
+            written.push(0);
+        }
+        ahead = written.len();
+        written.extend(raw);
+    }
+    written.push(0);
+    written.extend(payment);
+    let mut bytes = 0x0101_0101u32.to_le_bytes().to_vec();
+    bytes.extend(sha256d(payment));
+    bytes.extend(0xEFBE_0002u32.to_le_bytes());
+    bytes.push(roots.len() as u8);
+    bytes.extend(bumps);
+    bytes.push(entries.len() as u8 + 1);
+    ahead += bytes.len();
+    bytes.extend(written);
+    let case = Case {
+        name: format!("the extra entry, and whether it is proven: {extra:?}"),
+        bytes,
+        output_index: 0,
+        price: PRICE,
+        expected_script: payment::expected_script(),
+        roots,
+        tip: Some(tip),
+        chain: ChainParams::mainnet(),
+    };
+    (case, ahead)
+}
+
+/// A payment whose own spend is refused, in both transports. Sent alone, its
+/// answer carries `detail` in `data`. Beside an entry it does not rest on,
+/// proven or not, the answer is the bundle's: 400 `ERR_INVALID_PAYMENT`, the
+/// entry's offset in the description, and no other member.
+async fn refused_alone_and_beside_an_extra_entry(
+    coins: &[Vec<u8>],
+    payment: &[u8],
+    tip: u32,
+    mut detail: Value,
+) {
+    detail["txid"] = display(payment).into();
+    for in_body in [false, true] {
+        let (alone, _) = bundle(coins, payment, tip, None);
+        let (status, body, received) = present(&alone, in_body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "ERR_INVALID_PAYMENT");
+        assert_eq!(body["data"], detail, "{body}");
+        assert!(received.is_none());
+        for proven in [true, false] {
+            let (beside, offset) = bundle(coins, payment, tip, Some(proven));
+            let (status, body, received) = present(&beside, in_body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{}: {body}", beside.name);
+            assert_eq!(
+                body,
+                json!({
+                    "status": "error",
+                    "code": "ERR_INVALID_PAYMENT",
+                    "description": format!(
+                        "payment cannot be verified: BEEF is invalid at offset {offset}: UnrelatedTransaction"
+                    ),
+                }),
+                "{}",
+                beside.name
+            );
+            assert!(received.is_none(), "{}", beside.name);
+        }
+    }
+}
+
+/// A spend this host declines is not judged, whatever the bundle carries
+/// beside the payment: 422, with the same `cause` and `data`.
+#[tokio::test]
+async fn a_declined_spend_beside_an_extra_entry_is_not_judged_422() {
+    // One element doubled 25 times: past 32,000,000 bytes a stack.
+    let mut lock = vec![0x51];
+    for _ in 0..25 {
+        lock.extend([0x76, 0x7e]);
+    }
+    lock.extend([0x75, 0x51]);
+    let coins = [coin(0xA0, SATS, &lock)];
+    let payment = paying(&coins, 0);
+    for extra in [None, Some(true), Some(false)] {
+        let (case, _) = bundle(&coins, &payment, NOW, extra);
+        for in_body in [false, true] {
+            let (status, mut body, received) = present(&case, in_body).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{}: {body}",
+                case.name
+            );
+            let description = body["description"].take();
+            assert!(
+                description
+                    .as_str()
+                    .unwrap()
+                    .contains("no verdict on the payment"),
+                "{description}"
+            );
+            assert_eq!(
+                body,
+                json!({
+                    "status": "error",
+                    "code": "ERR_PAYMENT_NOT_JUDGED",
+                    "description": null,
+                    "cause": "memoryBudget",
+                    "data": {
+                        "code": "ERR_NOT_JUDGED",
+                        "cause": "memoryBudget",
+                        "txid": display(&payment),
+                        "input": 0,
+                    },
+                }),
+                "{}",
+                case.name
+            );
+            assert!(received.is_none(), "{}", case.name);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_script_beside_an_extra_entry_is_an_invalid_bundle() {
+    // OP_0: false in every era.
+    let coins = [coin(0xA0, SATS, &[0x00])];
+    let detail = json!({ "code": "ERR_SPEND_REFUSED", "input": 0 });
+    refused_alone_and_beside_an_extra_entry(&coins, &paying(&coins, 0), NOW, detail).await;
+}
+
+#[tokio::test]
+async fn an_output_not_available_beside_an_extra_entry_is_an_invalid_bundle() {
+    // The coin's transaction has outputs 0 and 1.
+    let coins = [coin(0xA0, SATS, &ANY_ERA)];
+    let detail = json!({ "code": "ERR_SPEND_REFUSED", "input": 0 });
+    refused_alone_and_beside_an_extra_entry(&coins, &paying(&coins, 2), NOW, detail).await;
+}
+
+#[tokio::test]
+async fn a_spend_that_creates_value_beside_an_extra_entry_is_an_invalid_bundle() {
+    let coins = [coin(0xA0, PRICE - 1, &ANY_ERA)];
+    let detail = json!({ "code": "ERR_SPEND_REFUSED", "input": null });
+    refused_alone_and_beside_an_extra_entry(&coins, &paying(&coins, 0), NOW, detail).await;
+}
+
+#[tokio::test]
+async fn an_input_value_out_of_range_beside_an_extra_entry_is_an_invalid_bundle() {
+    // Every satoshi there can be, and one more from a second coin.
+    let coins = [
+        coin(0xA0, 2_100_000_000_000_000, &ANY_ERA),
+        coin(0xA1, 1, &ANY_ERA),
+    ];
+    let detail = json!({ "code": "ERR_SPEND_REFUSED", "input": 1 });
+    refused_alone_and_beside_an_extra_entry(&coins, &paying(&coins, 0), NOW, detail).await;
+}
+
+#[tokio::test]
+async fn a_script_hash_output_after_genesis_beside_an_extra_entry_is_an_invalid_bundle() {
+    let coins = [coin(0xA0, SATS, &ANY_ERA)];
+    let script_hash = [&[0xa9, 0x14][..], &[7; 20], &[0x87]].concat();
+    let payment = raw_tx(
+        1,
+        &[(sha256d(&coins[0]), 0, Vec::new())],
+        &[(PRICE, payment::server_script()), (1, script_hash)],
+    );
+    let detail = json!({ "code": "ERR_SPEND_REFUSED", "input": null });
+    refused_alone_and_beside_an_extra_entry(&coins, &payment, NOW, detail).await;
+}
+
+#[tokio::test]
+async fn a_spend_not_final_beside_an_extra_entry_is_an_invalid_bundle() {
+    let coins = [coin(0xA0, SATS, &ANY_ERA)];
+    let mut payment = paying(&coins, 0);
+    // The one input's sequence, after the version (4), the count (1), the
+    // outpoint (36) and the empty script (1): below final, so the lock time,
+    // the last four bytes, is in force.
+    payment[42..46].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+    let lock_time = NOW + 1_000;
+    let end = payment.len() - 4;
+    payment[end..].copy_from_slice(&lock_time.to_le_bytes());
+    let detail = json!({ "code": "ERR_NOT_FINAL", "input": null, "lockTime": lock_time });
+    refused_alone_and_beside_an_extra_entry(&coins, &payment, NOW, detail).await;
+}
+
+#[tokio::test]
+async fn a_coinbase_not_mature_beside_an_extra_entry_is_an_invalid_bundle() {
+    let coins = [raw_tx(
+        1,
+        &[([0; 32], u32::MAX, Vec::new())],
+        &[(SATS, ANY_ERA.to_vec()), (0, ANY_ERA.to_vec())],
+    )];
+    // Mature for the next block at 100 deep: here it is 51.
+    let tip = COIN_AT + 50;
+    let detail = json!({ "code": "ERR_IMMATURE_COINBASE", "input": 0, "coinbaseHeight": COIN_AT });
+    refused_alone_and_beside_an_extra_entry(&coins, &paying(&coins, 0), tip, detail).await;
 }
