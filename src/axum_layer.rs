@@ -799,11 +799,9 @@ pub async fn require_payment(
             let spend_refused = matches!(
                 &alone,
                 Ok(Judged::Refused {
-                    verdict: PaymentVerdict::Unverifiable(
-                        reason @ UnverifiableReason::SpendRefused { .. }
-                    ),
+                    verdict: PaymentVerdict::Unverifiable(UnverifiableReason::SpendRefused { .. }),
                     ..
-                }) if !reason.is_decline()
+                })
             );
             if !spend_refused {
                 transaction = closure;
