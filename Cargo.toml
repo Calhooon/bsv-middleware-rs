@@ -24,7 +24,7 @@ exclude = ["/.github/", "/RELEASING.md", "/CLAUDE.md", "/tools/"]
 bsv-rs = { version = "0.9.15", features = ["auth", "wallet", "transaction"] }
 
 # The payment check: `payment_core`'s full verifiers call it whole.
-bsv-middleware-core = "0.5.2"
+bsv-middleware-core = "0.5.4"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -64,7 +64,7 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 # The payment check's cases, rows and properties, run through this crate's doors.
-bsv-middleware-core = { version = "0.5.2", features = ["conformance"] }
+bsv-middleware-core = { version = "0.5.4", features = ["conformance"] }
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }

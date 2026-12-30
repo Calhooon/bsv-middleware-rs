@@ -122,6 +122,8 @@ fn class_of(status: StatusCode, body: &Value, received: Option<&VerifiedPayment>
                 Class::RootMismatch
             } else if description == NOT_ATOMIC {
                 Class::Other("NotAtomic".into())
+            } else if description.starts_with("payment cannot be verified: BEEF is invalid") {
+                Class::Other("InvalidBeef".into())
             } else {
                 Class::Other(description)
             }
