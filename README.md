@@ -222,17 +222,51 @@ refuses every payment with a 500 until a `HeaderService` is supplied.
 
 ## Build and gate
 
+[tools/gate.sh](tools/gate.sh) is the gate: it holds every command a pull
+request must pass and the version of every tool those commands use.
+
 ```sh
-cargo test --all-features
-cargo build --lib --features axum
-cargo test --test conformance_brc29
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
+tools/gate.sh           # every step
+tools/gate.sh --list    # the steps
+tools/gate.sh clippy    # one step
 ```
 
-[.github/workflows/ci.yml](.github/workflows/ci.yml) runs the tests with all
-features, formatting, clippy, the payment vectors and a
-`wasm32-unknown-unknown` build on each PR and push to main.
+It needs git, python3 and rustup, with the Rust version named at the top of the
+script, its wasm32 target, rustfmt and Clippy; the `reference-client` step also
+needs Node and npm. It installs cargo-nextest itself, under the target
+directory.
+
+| step | what it runs |
+|---|---|
+| `secrets` | the scan for keys and tokens |
+| `locks` | at most one bsv-rs in a committed lock |
+| `fmt` | formatting |
+| `clippy` | Clippy on every target with all features, then on the library with the default features, with `axum` alone and for wasm32 |
+| `test` | every test with all features under cargo-nextest, the doc tests, and a build of the library with `axum` alone |
+| `vectors` | the BRC-29 vectors and the payment tests, with the default features |
+| `wasm32` | a build for `wasm32-unknown-unknown` |
+| `reference-client` | the example server, driven by the [reference's own client](tools/reference-client/README.md) |
+
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs the same steps, one job
+each, on pull requests, on main and on a release tag. A pull request to main that
+changes only documents (this page, the changelog, the release page, the pages of
+`docs/`, the licences) builds nothing, and every check still reports; every other
+pull request builds whole. Main's own copy of the script decides which files are
+documents, so a change of that list holds once it is merged. `secrets` and
+`locks` run on all of them.
+
+A default filter leaves no test out, and a failing test is not retried: the gate
+gives nextest an empty configuration in place of `.config/nextest.toml`. A pull
+request that changes one of the gate's own files carries a warning in every check
+that names the files it changes, to be read line by line. Those files are all of
+`tools/`, `.github/`, `.config/` and `.cargo/`, `.gitmodules`, and in any folder
+`.gitattributes` and the settings of rustfmt and Clippy. The sources, the tests,
+the examples and the manifest are not among them: they are always built whole.
+
+[tools/gate-trial.sh](tools/gate-trial.sh) shows, without a build, what a hosted
+job decides for each kind of change and that a failed command fails its step. It
+needs git and python3, no package, and works only in a folder it makes.
+
 [RELEASING.md](RELEASING.md) defines the required checks and tag-based trusted
 publishing. [deny.toml](deny.toml) is the stack's template for
 `cargo deny check`. [tests](tests) contains the streaming and resource
