@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- The Axum gate answers a payment whose bundle carries a proven transaction the payment does not rest on, and one of whose own transactions has a spend refused, as an invalid bundle: 400 `ERR_INVALID_PAYMENT`, its description naming `UnrelatedTransaction` and the entry's offset. A spend not yet final, or of a coinbase not yet mature, is a refused spend here. The same holds where the entry it does not rest on is not proven. The payer sends the payment's own transactions alone, each mined one with its own proof. A bundle whose one fault is such an entry, its spends sound, is taken, and the handler receives the payment with its own dependency closure alone.
+- The crate requires `bsv-middleware-core` 0.5.4 (caret).
+
 ## [0.7.2] - 2026-12-24
 
 - The payment check judges a payment's scripts under the node's word of the spend's era. `verify_payment`, `verify_payment_async` and the Axum gate hand a payment to `bsv-middleware-core` 0.5.2's check and give its answer in this crate's types. A coin whose creator the payment proves at or above the Genesis height is read in the era of its proven height; a coin of an unproven creator is read under every era its height can lie in: taken where all pass, refused where all fail, not judged where they differ. What a caller meets: a spend the node's rules of its era refuse is `SpendRefused` (400), and one the payment does not settle is not judged (422).

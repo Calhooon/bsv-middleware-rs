@@ -77,7 +77,8 @@
 //! fault is an entry the payment does not depend on is re-formed as the
 //! reference re-forms it for its wallet (`index.ts:114-118`), the declared
 //! payment with its own dependency closure alone, and those bytes are judged
-//! and handed on.
+//! and handed on; where a spend is refused in them, the answer is the bundle's
+//! own, an invalid BEEF (400 `ERR_INVALID_PAYMENT`).
 //!
 //! # One payment per derivation prefix
 //!
@@ -773,7 +774,9 @@ pub async fn require_payment(
     .await;
     // The bundle carries a transaction the payment does not depend on (its
     // structure's refusal, before any header is asked): the payment's own
-    // closure is judged, and handed on, alone.
+    // closure is judged, and handed on, alone. A spend refused there is not
+    // the answer: what the closure leaves out can be the proof that the
+    // refused transaction is mined, so the bundle's own refusal stands.
     if let Ok(Judged::Refused {
         verdict:
             PaymentVerdict::Unverifiable(UnverifiableReason::InvalidBeef {
@@ -784,16 +787,28 @@ pub async fn require_payment(
     }) = &judged
     {
         if let Some(closure) = atomic_closure(&transaction) {
-            transaction = closure;
             // The payment sent was within the figure; re-formed, it is
             // judged whole.
-            judged = judge(
+            let alone = judge(
                 &to_verify,
-                &mut SliceSource::new(&transaction),
+                &mut SliceSource::new(&closure),
                 headers,
-                budget.max(transaction.len()),
+                budget.max(closure.len()),
             )
             .await;
+            let spend_refused = matches!(
+                &alone,
+                Ok(Judged::Refused {
+                    verdict: PaymentVerdict::Unverifiable(
+                        reason @ UnverifiableReason::SpendRefused { .. }
+                    ),
+                    ..
+                }) if !reason.is_decline()
+            );
+            if !spend_refused {
+                transaction = closure;
+                judged = alone;
+            }
         }
     }
     // An answer this crate does not read: no verdict on the payment.

@@ -6,10 +6,11 @@ the crate supplies protocol verification.
 
 This tree is **0.7.2** (`Cargo.toml` says 0.7.2); each release is the tag
 `v<version>`, published on crates.io as the same version. It depends on
-**bsv-rs 0.9** (0.9.15 or later) and **bsv-middleware-core 0.5** (0.5.2 or
+**bsv-rs 0.9** (0.9.15 or later) and **bsv-middleware-core 0.5** (0.5.4 or
 later, the payment check) by caret, and the re-exported bsv-rs types come from that
 line, so a consumer moves bsv-rs and this crate together.
-[CHANGELOG.md](CHANGELOG.md) records each release; the repository's Releases
+[CHANGELOG.md](CHANGELOG.md) records each release, and under Unreleased what
+this tree holds past the last one; the repository's Releases
 page carries one Release per tag.
 
 ## Install
@@ -114,7 +115,8 @@ the prefix is spent and before the handler. The bytes the payer sent are
 judged, and passed to the handler in `VerifiedPayment::transaction`; a BEEF
 whose one fault is an entry the payment does not depend on is re-formed as
 the reference re-forms it, the declared transaction with its own dependency
-closure alone.
+closure alone; where a spend is refused in that closure, the answer is 400
+`ERR_INVALID_PAYMENT` for an invalid BEEF.
 
 The gate's statuses and codes are the reference payment middleware's
 (ts-stack@57c5f13 `packages/middleware/payment-express-middleware/src/index.ts`)
