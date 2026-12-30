@@ -282,3 +282,4 @@ Dependabot moves the stack's crates daily at 18:00Z under
 [.github/dependabot.yml](.github/dependabot.yml).
 
 Licensed under MIT OR Apache-2.0, as declared in [Cargo.toml](Cargo.toml).
+A line of a trial.
