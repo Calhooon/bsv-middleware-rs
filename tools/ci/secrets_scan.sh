@@ -733,3 +733,4 @@ if findings:
 print(f'keys and tokens: {scope} clean')
 PY
 python3 -c "$KEYSCAN" "${1:-origin/main}" "$KEY_DOOR" "$AWS_EXAMPLE" "$NOTPEM" "$RELEASE_TAGS"
+# A line of a trial.

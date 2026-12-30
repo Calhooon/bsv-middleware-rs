@@ -1,0 +1,21 @@
+name: trial
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  whole:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        fetch-depth: 0
+    - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+      with:
+        toolchain: 1.100.1
+        components: rustfmt, clippy
+        targets: wasm32-unknown-unknown
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      with:
+        node-version: 22
+    - run: tools/gate.sh
+    - run: git status --short && git diff --exit-code HEAD
