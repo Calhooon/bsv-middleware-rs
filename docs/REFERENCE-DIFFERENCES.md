@@ -57,7 +57,13 @@ to a body or a response.
   refusal in the wallet server's members: `code` (`ERR_NOT_JUDGED`), `cause`,
   `txid` and `input`. The 400 of a payment whose spend is refused carries
   `data` likewise, `code` being `ERR_SPEND_REFUSED`, `ERR_NOT_FINAL` (with
-  `lockTime`) or `ERR_IMMATURE_COINBASE` (with `coinbaseHeight`).
+  `lockTime`) or `ERR_IMMATURE_COINBASE` (with `coinbaseHeight`), where the
+  bundle carries the payment's own transactions alone. Where it also carries
+  a transaction the payment does not rest on, the 400 is the bundle's own
+  and carries no `data`: its description names `UnrelatedTransaction` and
+  that entry's offset. A spend not final, or of a coinbase not mature, is
+  answered so too; the same payment sent without that entry is answered with
+  the spend's own `data`. The prefix is not spent by either answer.
 - The descriptions are the gate's own words where they say more (what to
   send, what was not judged); where the reference has a sentence for the same
   answer and the gate says no more, it is the reference's. The statuses,

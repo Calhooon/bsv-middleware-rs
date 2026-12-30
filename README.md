@@ -9,7 +9,8 @@ This tree is **0.7.2** (`Cargo.toml` says 0.7.2); each release is the tag
 **bsv-rs 0.9** (0.9.15 or later) and **bsv-middleware-core 0.5** (0.5.4 or
 later, the payment check) by caret, and the re-exported bsv-rs types come from that
 line, so a consumer moves bsv-rs and this crate together.
-[CHANGELOG.md](CHANGELOG.md) records each release; the repository's Releases
+[CHANGELOG.md](CHANGELOG.md) records each release, and under Unreleased what
+this tree holds past the last one; the repository's Releases
 page carries one Release per tag.
 
 ## Install
