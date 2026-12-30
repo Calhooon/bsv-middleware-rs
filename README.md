@@ -238,6 +238,10 @@ script, its wasm32 target, rustfmt and Clippy; the `reference-client` step also
 needs Node and npm. It installs cargo-nextest itself, under the target
 directory.
 
+That Rust version is moved by a change of its own; the release workflow
+builds the package it publishes on the toolchain it names itself
+(`toolchain: stable` in [release.yml](.github/workflows/release.yml)).
+
 | step | what it runs |
 |---|---|
 | `secrets` | the scan for keys and tokens |

@@ -14,7 +14,7 @@
 set -euo pipefail
 
 # The pinned versions: a change here moves the desk, the hosted jobs and their caches together.
-RUST=1.100.1
+RUST=1.101.0
 NODE=22 # the hosted jobs' Node; at a desk, this or a later one
 NEXTEST=0.9.150
 
