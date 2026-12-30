@@ -171,14 +171,23 @@ fn chain_atomic(count: usize, padding: usize) -> (Vec<u8>, Vec<(u32, String)>) {
     (bytes, vec![(HEIGHT, root)])
 }
 
-/// A subject funded by `bump_count` transactions, each proven by its own
-/// one-leaf BUMP at its own height. Returns the Atomic BEEF and its roots.
+/// The txid of an outside transaction of its own for each `number`: what the
+/// funding transaction of that number spends output 0 of.
+fn outside(number: u32) -> [u8; 32] {
+    let mut source = [0xAA; 32];
+    source[..4].copy_from_slice(&number.to_le_bytes());
+    source
+}
+
+/// A subject funded by `bump_count` transactions, each spending an outside
+/// coin of its own and proven by its own one-leaf BUMP at its own height.
+/// Returns the Atomic BEEF and its roots.
 fn funded_atomic(bump_count: usize) -> (Vec<u8>, Vec<(u32, String)>) {
     let mut beef = Beef::new();
     let mut sources = Vec::new();
     let mut roots = Vec::new();
     for nonce in 0..bump_count {
-        let funding = raw_tx(&[[0xAA; 32]], nonce as u32, 0);
+        let funding = raw_tx(&[outside(nonce as u32)], nonce as u32, 0);
         let id = txid(&funding);
         let height = HEIGHT + nonce as u32;
         let bump = beef.merge_bump(MerklePath::from_coinbase_txid(
