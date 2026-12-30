@@ -10,3 +10,4 @@
 6. `.github/workflows/release.yml` checks the tag against `Cargo.toml`, reruns the checks, and publishes.
 7. Nothing publishes from a laptop; no crates.io token is stored anywhere.
 8. crates.io Trusted Publishing names owner `Calhooon`, repository `bsv-middleware-rs`, workflow `release.yml`, no environment.
+A line of a trial.
